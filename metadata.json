@@ -1,0 +1,6 @@
+{
+  "name": "ABLINER PARTS INVENTORY",
+  "description": "Offline-first and Google Sheets synced warehouse parts inventory PWA for Android stockmen.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,398 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Camera,
+  Eye,
+  Flashlight,
+  Keyboard,
+  PackagePlus,
+  RefreshCw,
+  ScanBarcode,
+  XCircle,
+} from 'lucide-react';
+import { StockItem } from '../types/inventory';
+import { findProductByCode, formatQty } from '../utils/formatters';
+
+interface ScannerViewProps {
+  stocks: StockItem[];
+  onGoStockIn: (partId: string) => void;
+  onGoStockOut: (partId: string) => void;
+  onViewProduct: (item: StockItem) => void;
+  onAddNewWithCode: (code: string) => void;
+}
+
+const SUPPORTED_FORMATS = [
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.QR_CODE,
+];
+
+export const ScannerView: React.FC<ScannerViewProps> = ({
+  stocks,
+  onGoStockIn,
+  onGoStockOut,
+  onViewProduct,
+  onAddNewWithCode,
+}) => {
+  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('starting');
+  const [cameraError, setCameraError] = useState('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [manualInput, setManualInput] = useState('');
+  const [scannedCode, setScannedCode] = useState<string | null>(null);
+  const [startSeed, setStartSeed] = useState(0);
+
+  const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
+
+  useEffect(() => {
+    let mounted = true;
+
+    const start = async () => {
+      setCameraStatus('starting');
+      setCameraError('');
+      setTorchSupported(false);
+      setTorchOn(false);
+
+      await new Promise((r) => setTimeout(r, 80));
+      if (!mounted) return;
+
+      try {
+        const scanner = new Html5Qrcode('reader', {
+          formatsToSupport: SUPPORTED_FORMATS,
+          verbose: false,
+        });
+        scannerRef.current = scanner;
+
+        await scanner.start(
+          { facingMode: 'environment' },
+          {
+            fps: 12,
+            qrbox: { width: 260, height: 170 },
+            aspectRatio: 1.333,
+          },
+          (decodedText) => {
+            const clean = decodedText.trim();
+            if (!clean) return;
+            setScannedCode(clean);
+            setManualInput(clean);
+            if (typeof navigator !== 'undefined' && navigator.vibrate) {
+              navigator.vibrate(80);
+            }
+          },
+          () => {}
+        );
+
+        if (!mounted) {
+          await scanner.stop().catch(() => {});
+          return;
+        }
+
+        setCameraActive(true);
+        setCameraStatus('active');
+
+        try {
+          const caps = scanner.getRunningTrackCapabilities?.() as
+            | { torch?: boolean }
+            | undefined;
+          if (caps && caps.torch) {
+            setTorchSupported(true);
+          }
+        } catch {
+          // Optional torch
+        }
+      } catch (err) {
+        if (!mounted) return;
+        setCameraActive(false);
+        setCameraStatus('error');
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('notallowed')) {
+          setCameraError(
+            'Camera permission denied. Allow camera access in your Android browser settings, or enter the code manually below.'
+          );
+        } else {
+          setCameraError(
+            'Rear camera unavailable or in use. Use the manual SKU / Serial / Barcode input below.'
+          );
+        }
+      }
+    };
+
+    start();
+
+    return () => {
+      mounted = false;
+      const instance = scannerRef.current;
+      scannerRef.current = null;
+      if (instance) {
+        instance
+          .stop()
+          .then(() => instance.clear())
+          .catch(() => {});
+      }
+    };
+  }, [startSeed]);
+
+  const handleToggleTorch = async () => {
+    if (!scannerRef.current || !torchSupported) return;
+    try {
+      const next = !torchOn;
+      await scannerRef.current.applyVideoConstraints({
+        advanced: [{ torch: next } as unknown as MediaTrackConstraintSet],
+      });
+      setTorchOn(next);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleManualLookup = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = manualInput.trim();
+    if (!cleaned) return;
+    setScannedCode(cleaned);
+  };
+
+  const handleClearResult = () => {
+    setScannedCode(null);
+    setManualInput('');
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-2xl font-bold text-white tracking-tight">
+            Barcode &amp; QR Scanner
+          </h2>
+          <p className="text-sm text-zinc-400 mt-0.5">
+            Works 100% offline. Matches PartID (SKU), Serial, or Barcode.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {cameraActive && torchSupported && (
+            <button
+              type="button"
+              onClick={handleToggleTorch}
+              className={`min-h-[44px] px-4 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-colors ${
+                torchOn
+                  ? 'bg-[#F97316] text-white'
+                  : 'bg-[#1E1E1E] border border-[#2E2E2E] text-zinc-200 hover:bg-[#262626]'
+              }`}
+            >
+              <Flashlight className="w-4 h-4" />
+              {torchOn ? 'Flashlight On' : 'Flashlight'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setStartSeed((s) => s + 1)}
+            className="min-h-[44px] px-4 rounded-xl bg-[#1E1E1E] border border-[#2E2E2E] text-sm font-medium text-zinc-200 hover:bg-[#262626] inline-flex items-center gap-2 transition-colors"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Restart Camera
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left: Camera + Manual Input */}
+        <div className="lg:col-span-7 space-y-4">
+          <div className="relative w-full aspect-[4/3] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E] flex items-center justify-center">
+            <div id="reader" className="w-full h-full" />
+
+            {cameraStatus === 'starting' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center">
+                <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
+                <p className="text-sm font-medium text-zinc-200">Starting rear camera...</p>
+                <p className="text-xs text-zinc-400">
+                  Supports EAN-13, EAN-8, UPC-A, UPC-E, CODE-128, CODE-39, QR
+                </p>
+              </div>
+            )}
+
+            {cameraStatus === 'error' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E] p-6 text-center">
+                <Camera className="w-10 h-10 text-zinc-500" />
+                <p className="text-sm text-zinc-300 max-w-sm">{cameraError}</p>
+                <button
+                  type="button"
+                  onClick={() => setStartSeed((s) => s + 1)}
+                  className="min-h-[48px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Request Camera Permission
+                </button>
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={handleManualLookup}
+            className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-4 space-y-3"
+          >
+            <label
+              htmlFor="scanner-manual-input"
+              className="flex items-center gap-2 text-sm font-medium text-zinc-300"
+            >
+              <Keyboard className="w-4 h-4 text-[#3B82F6]" />
+              Manual Code / Hardware Scanner Input
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="scanner-manual-input"
+                type="text"
+                value={manualInput}
+                onChange={(e) => setManualInput(e.target.value)}
+                placeholder="Type SKU-1000, PartID-001, Serial, or Barcode"
+                className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white placeholder:text-zinc-500 font-mono text-sm focus:outline-none focus:border-[#3B82F6]"
+              />
+              <button
+                type="submit"
+                disabled={!manualInput.trim()}
+                className="min-h-[48px] px-6 rounded-xl bg-[#3B82F6] hover:bg-blue-600 disabled:opacity-40 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                Find Part
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Right: Scan Result Panel */}
+        <div className="lg:col-span-5">
+          {!scannedCode ? (
+            <div className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-6 text-center space-y-3">
+              <div className="w-12 h-12 rounded-2xl bg-[#121212] border border-[#2E2E2E] flex items-center justify-center mx-auto">
+                <ScanBarcode className="w-6 h-6 text-[#3B82F6]" />
+              </div>
+              <h3 className="font-display text-lg font-bold text-white">Ready to Scan</h3>
+              <p className="text-sm text-zinc-400">
+                Scan any barcode or QR label, or enter a PartID / Serial manually to jump directly to Stock IN or Stock OUT.
+              </p>
+              <div className="pt-2 text-xs text-zinc-500">
+                Formats: EAN-13 · EAN-8 · UPC-A · UPC-E · CODE-128 · CODE-39 · QR
+              </div>
+            </div>
+          ) : matchedItem ? (
+            <div className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-5 space-y-5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-mono text-[#3B82F6] font-semibold">
+                    Matched · {scannedCode}
+                  </div>
+                  <h3 className="font-display text-xl font-bold text-white mt-1 break-words">
+                    {matchedItem.parts}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400 mt-1.5">
+                    <span className="font-mono text-zinc-300">{matchedItem.partId}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{matchedItem.category}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{matchedItem.serial}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearResult}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-[#262626] shrink-0"
+                  aria-label="Clear scan result"
+                >
+                  <XCircle className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 py-3 border-y border-[#2E2E2E]">
+                <div>
+                  <div className="text-xs text-zinc-400">Current Stocks</div>
+                  <div
+                    className={`font-mono tabular-nums text-2xl font-bold mt-0.5 ${
+                      matchedItem.currentStocks <= matchedItem.minStockAlert
+                        ? 'text-[#F97316]'
+                        : 'text-white'
+                    }`}
+                  >
+                    {formatQty(matchedItem.currentStocks)}{' '}
+                    <span className="text-sm font-normal text-zinc-400">{matchedItem.unit}</span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-zinc-400">Min Alert Level</div>
+                  <div className="font-mono tabular-nums text-2xl font-bold text-zinc-300 mt-0.5">
+                    {formatQty(matchedItem.minStockAlert)}{' '}
+                    <span className="text-sm font-normal text-zinc-400">{matchedItem.unit}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => onGoStockIn(matchedItem.partId)}
+                  className="min-h-[52px] px-4 rounded-xl bg-[#22C55E] hover:bg-green-500 text-black font-bold text-base inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <ArrowDownLeft className="w-5 h-5" />
+                  Stock IN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onGoStockOut(matchedItem.partId)}
+                  className="min-h-[52px] px-4 rounded-xl bg-[#EF4444] hover:bg-red-500 text-white font-bold text-base inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <ArrowUpRight className="w-5 h-5" />
+                  Stock OUT
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onViewProduct(matchedItem)}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#262626] hover:bg-[#303030] text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Eye className="w-4 h-4" />
+                View Full Product Details
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-[#F97316]">No Matching Part Found</div>
+                  <h3 className="font-display text-lg font-bold text-white mt-1 font-mono break-all">
+                    {scannedCode}
+                  </h3>
+                  <p className="text-sm text-zinc-400 mt-1">
+                    No product in local storage matches this PartID, Serial, or Barcode.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearResult}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-[#262626] shrink-0"
+                  aria-label="Clear scan result"
+                >
+                  <XCircle className="w-5 h-5" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onAddNewWithCode(scannedCode)}
+                className="w-full min-h-[52px] px-4 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white font-bold text-base inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <PackagePlus className="w-5 h-5" />
+                Add New Part with This Code
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
