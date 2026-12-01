@@ -20,15 +20,45 @@ const SUPPORTED_FORMATS = [
   Html5QrcodeSupportedFormats.QR_CODE,
 ];
 
+function formatCameraError(err: unknown): string {
+  if (err instanceof Error) {
+    return `${err.name || 'Error'}: ${err.message || 'Unknown camera error'}`;
+  }
+  if (typeof err === 'object' && err !== null) {
+    const e = err as { name?: string; message?: string };
+    if (e.name || e.message) {
+      return `${e.name || 'Error'}: ${e.message || String(err)}`;
+    }
+  }
+  return `Error: ${String(err)}`;
+}
+
+async function cleanupScannerInstance(scanner: Html5Qrcode | null): Promise<void> {
+  if (!scanner) return;
+  try {
+    await scanner.stop().catch(() => {});
+  } finally {
+    try {
+      scanner.clear();
+    } catch {
+      // Ignore if DOM already cleared
+    }
+  }
+}
+
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   isOpen,
   title = 'Scan Barcode or QR Code',
-  subtitle = 'Point rear camera at SKU, Serial, or Barcode label',
+  subtitle = 'Point camera at SKU, Serial, or Barcode label',
   onDetected,
   onClose,
 }) => {
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const cleanupPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const handledRef = useRef(false);
+  const onDetectedRef = useRef(onDetected);
+  onDetectedRef.current = onDetected;
+
   const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [manualCode, setManualCode] = useState('');
@@ -38,96 +68,126 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+
+    let cancelled = false;
     handledRef.current = false;
     setCameraStatus('starting');
     setErrorMessage('');
     setTorchSupported(false);
     setTorchOn(false);
 
-    let mounted = true;
     const elementId = 'modal-reader';
 
     const startScanner = async () => {
-      // Wait for DOM element
-      await new Promise((r) => setTimeout(r, 80));
-      if (!mounted) return;
+      await cleanupPromiseRef.current;
+      if (cancelled) return;
+
+      if (scannerRef.current) {
+        const old = scannerRef.current;
+        scannerRef.current = null;
+        await cleanupScannerInstance(old);
+      }
+      if (cancelled) return;
+
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => setTimeout(resolve, 60));
+      });
+      if (cancelled) return;
+
+      if (!document.getElementById(elementId)) {
+        setCameraStatus('error');
+        setErrorMessage('Error: Modal scanner container #modal-reader not found in DOM.');
+        return;
+      }
+
+      let html5QrCode: Html5Qrcode | null = null;
 
       try {
-        const scanner = new Html5Qrcode(elementId, {
+        const cameras = await Html5Qrcode.getCameras();
+        if (cancelled) return;
+
+        if (!cameras || cameras.length === 0) {
+          const notFoundErr = new Error('No camera devices found on this device.');
+          notFoundErr.name = 'NotFoundError';
+          throw notFoundErr;
+        }
+
+        const backCamera = cameras.find((c) =>
+          /back|rear|environment/i.test(c.label || '')
+        );
+        const cameraId = (backCamera ?? cameras[0]).id;
+
+        html5QrCode = new Html5Qrcode(elementId, {
           formatsToSupport: SUPPORTED_FORMATS,
           verbose: false,
         });
-        scannerRef.current = scanner;
+        scannerRef.current = html5QrCode;
 
-        await scanner.start(
-          { facingMode: 'environment' },
+        await html5QrCode.start(
+          cameraId,
           {
-            fps: 12,
-            qrbox: { width: 250, height: 160 },
-            aspectRatio: 1.333,
+            fps: 10,
+            qrbox: { width: 250, height: 250 },
           },
           (decodedText) => {
             if (handledRef.current) return;
             handledRef.current = true;
             const trimmed = decodedText.trim();
-            scanner
-              .stop()
-              .catch(() => {})
-              .finally(() => {
-                onDetected(trimmed);
-              });
+            cleanupScannerInstance(html5QrCode).finally(() => {
+              if (scannerRef.current === html5QrCode) {
+                scannerRef.current = null;
+              }
+              onDetectedRef.current(trimmed);
+            });
           },
           () => {
-            // Ignore per-frame decode misses
+            // Per-frame miss; no-op
           }
         );
 
-        if (!mounted) {
-          await scanner.stop().catch(() => {});
+        if (cancelled) {
+          await cleanupScannerInstance(html5QrCode);
+          if (scannerRef.current === html5QrCode) {
+            scannerRef.current = null;
+          }
           return;
         }
 
         setCameraStatus('active');
         try {
-          const track = scanner.getRunningTrackCapabilities?.() as
+          const track = html5QrCode.getRunningTrackCapabilities?.() as
             | { torch?: boolean }
             | undefined;
           if (track && track.torch) {
             setTorchSupported(true);
           }
         } catch {
-          // Torch capability check optional
+          // Torch optional
         }
       } catch (err) {
-        if (!mounted) return;
-        setCameraStatus('error');
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('notallowed')) {
-          setErrorMessage(
-            'Camera permission was denied. Enable camera access in browser settings or enter the code manually below.'
-          );
-        } else {
-          setErrorMessage(
-            'Rear camera unavailable on this device. Use manual code entry below.'
-          );
+        if (html5QrCode) {
+          await cleanupScannerInstance(html5QrCode);
+          if (scannerRef.current === html5QrCode) {
+            scannerRef.current = null;
+          }
         }
+        if (cancelled) return;
+        setCameraStatus('error');
+        setErrorMessage(formatCameraError(err));
       }
     };
 
     startScanner();
 
     return () => {
-      mounted = false;
+      cancelled = true;
       const instance = scannerRef.current;
       scannerRef.current = null;
-      if (instance) {
-        instance
-          .stop()
-          .then(() => instance.clear())
-          .catch(() => {});
-      }
+      cleanupPromiseRef.current = cleanupPromiseRef.current.then(() =>
+        cleanupScannerInstance(instance)
+      );
     };
-  }, [isOpen, retrySeed, onDetected]);
+  }, [isOpen, retrySeed]);
 
   const toggleTorch = async () => {
     if (!scannerRef.current || !torchSupported) return;
@@ -138,7 +198,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       });
       setTorchOn(next);
     } catch {
-      // Ignore if device refuses torch toggle
+      // Ignore
     }
   };
 
@@ -146,7 +206,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     e.preventDefault();
     const cleaned = manualCode.trim();
     if (!cleaned) return;
-    onDetected(cleaned);
+    onDetectedRef.current(cleaned);
   };
 
   if (!isOpen) return null;
@@ -175,20 +235,24 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         </div>
 
         {/* Camera Viewport */}
-        <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-[#121212] border border-[#2E2E2E] flex items-center justify-center">
-          <div id="modal-reader" className="w-full h-full" />
+        <div className="relative w-full min-h-[300px] rounded-xl overflow-hidden bg-[#121212] border border-[#2E2E2E] flex items-center justify-center">
+          <div id="modal-reader" className="w-full min-h-[300px]" />
 
           {cameraStatus === 'starting' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#121212]/90 text-zinc-300 p-4 text-center">
               <Camera className="w-8 h-8 text-[#3B82F6] animate-pulse" />
-              <p className="text-sm font-medium">Requesting rear camera...</p>
+              <p className="text-sm font-medium">Detecting cameras and requesting access...</p>
             </div>
           )}
 
           {cameraStatus === 'error' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#121212] text-zinc-300 p-5 text-center">
-              <Camera className="w-9 h-9 text-zinc-500" />
-              <p className="text-sm text-zinc-300 max-w-xs">{errorMessage}</p>
+              <Camera className="w-9 h-9 text-[#EF4444]" />
+              <div className="max-w-sm rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/40 px-3.5 py-2.5">
+                <p className="text-xs font-mono font-semibold text-[#EF4444] break-words">
+                  {errorMessage}
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setRetrySeed((s) => s + 1)}

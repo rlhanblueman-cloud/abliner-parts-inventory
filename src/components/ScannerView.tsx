@@ -33,6 +33,32 @@ const SUPPORTED_FORMATS = [
   Html5QrcodeSupportedFormats.QR_CODE,
 ];
 
+function formatCameraError(err: unknown): string {
+  if (err instanceof Error) {
+    return `${err.name || 'Error'}: ${err.message || 'Unknown camera error'}`;
+  }
+  if (typeof err === 'object' && err !== null) {
+    const e = err as { name?: string; message?: string };
+    if (e.name || e.message) {
+      return `${e.name || 'Error'}: ${e.message || String(err)}`;
+    }
+  }
+  return `Error: ${String(err)}`;
+}
+
+async function cleanupScannerInstance(scanner: Html5Qrcode | null): Promise<void> {
+  if (!scanner) return;
+  try {
+    await scanner.stop().catch(() => {});
+  } finally {
+    try {
+      scanner.clear();
+    } catch {
+      // Ignore if DOM already cleared
+    }
+  }
+}
+
 export const ScannerView: React.FC<ScannerViewProps> = ({
   stocks,
   onGoStockIn,
@@ -41,9 +67,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onAddNewWithCode,
 }) => {
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const cleanupPromiseRef = useRef<Promise<void>>(Promise.resolve());
+
   const [cameraActive, setCameraActive] = useState(false);
-  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('starting');
+  const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
   const [cameraError, setCameraError] = useState('');
+  const [activeCameraLabel, setActiveCameraLabel] = useState('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualInput, setManualInput] = useState('');
@@ -53,90 +82,136 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
 
   useEffect(() => {
-    let mounted = true;
+    let cancelled = false;
 
-    const start = async () => {
+    const startScanner = async () => {
+      // Wait for any previous StrictMode cleanup to finish before touching #reader
+      await cleanupPromiseRef.current;
+      if (cancelled) return;
+
+      // Ensure any stray instance is cleaned up before starting a new one
+      if (scannerRef.current) {
+        const old = scannerRef.current;
+        scannerRef.current = null;
+        await cleanupScannerInstance(old);
+      }
+      if (cancelled) return;
+
+      setCameraActive(false);
       setCameraStatus('starting');
       setCameraError('');
+      setActiveCameraLabel('');
       setTorchSupported(false);
       setTorchOn(false);
 
-      await new Promise((r) => setTimeout(r, 80));
-      if (!mounted) return;
+      // Ensure #reader DOM element is mounted and painted with layout dimensions
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => setTimeout(resolve, 50));
+      });
+      if (cancelled) return;
+
+      const readerEl = document.getElementById('reader');
+      if (!readerEl) {
+        setCameraStatus('error');
+        setCameraError('Error: Scanner container #reader is not mounted in the DOM.');
+        return;
+      }
+
+      let html5QrCode: Html5Qrcode | null = null;
 
       try {
-        const scanner = new Html5Qrcode('reader', {
+        // 1. Enumerate available cameras first (works on both Android & laptop webcams)
+        const cameras = await Html5Qrcode.getCameras();
+        if (cancelled) return;
+
+        if (!cameras || cameras.length === 0) {
+          const notFoundErr = new Error('No camera devices found on this device.');
+          notFoundErr.name = 'NotFoundError';
+          throw notFoundErr;
+        }
+
+        // Prefer back/rear/environment camera on mobile; fallback to cameras[0] on laptops/webcams
+        const backCamera = cameras.find((c) =>
+          /back|rear|environment/i.test(c.label || '')
+        );
+        const selectedCamera = backCamera ?? cameras[0];
+        const cameraId = selectedCamera.id;
+
+        html5QrCode = new Html5Qrcode('reader', {
           formatsToSupport: SUPPORTED_FORMATS,
           verbose: false,
         });
-        scannerRef.current = scanner;
+        scannerRef.current = html5QrCode;
 
-        await scanner.start(
-          { facingMode: 'environment' },
+        const onScanSuccess = (decodedText: string) => {
+          const clean = decodedText.trim();
+          if (!clean) return;
+          setScannedCode(clean);
+          setManualInput(clean);
+          if (typeof navigator !== 'undefined' && navigator.vibrate) {
+            navigator.vibrate(80);
+          }
+        };
+
+        const onScanFailure = () => {
+          // Per-frame miss; no-op
+        };
+
+        await html5QrCode.start(
+          cameraId,
           {
-            fps: 12,
-            qrbox: { width: 260, height: 170 },
-            aspectRatio: 1.333,
+            fps: 10,
+            qrbox: { width: 250, height: 250 },
           },
-          (decodedText) => {
-            const clean = decodedText.trim();
-            if (!clean) return;
-            setScannedCode(clean);
-            setManualInput(clean);
-            if (typeof navigator !== 'undefined' && navigator.vibrate) {
-              navigator.vibrate(80);
-            }
-          },
-          () => {}
+          onScanSuccess,
+          onScanFailure
         );
 
-        if (!mounted) {
-          await scanner.stop().catch(() => {});
+        if (cancelled) {
+          await cleanupScannerInstance(html5QrCode);
+          if (scannerRef.current === html5QrCode) {
+            scannerRef.current = null;
+          }
           return;
         }
 
+        setActiveCameraLabel(selectedCamera.label || 'Camera Active');
         setCameraActive(true);
         setCameraStatus('active');
 
         try {
-          const caps = scanner.getRunningTrackCapabilities?.() as
+          const caps = html5QrCode.getRunningTrackCapabilities?.() as
             | { torch?: boolean }
             | undefined;
           if (caps && caps.torch) {
             setTorchSupported(true);
           }
         } catch {
-          // Optional torch
+          // Torch optional
         }
       } catch (err) {
-        if (!mounted) return;
+        if (html5QrCode) {
+          await cleanupScannerInstance(html5QrCode);
+          if (scannerRef.current === html5QrCode) {
+            scannerRef.current = null;
+          }
+        }
+        if (cancelled) return;
         setCameraActive(false);
         setCameraStatus('error');
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('notallowed')) {
-          setCameraError(
-            'Camera permission denied. Allow camera access in your Android browser settings, or enter the code manually below.'
-          );
-        } else {
-          setCameraError(
-            'Rear camera unavailable or in use. Use the manual SKU / Serial / Barcode input below.'
-          );
-        }
+        setCameraError(formatCameraError(err));
       }
     };
 
-    start();
+    startScanner();
 
     return () => {
-      mounted = false;
+      cancelled = true;
       const instance = scannerRef.current;
       scannerRef.current = null;
-      if (instance) {
-        instance
-          .stop()
-          .then(() => instance.clear())
-          .catch(() => {});
-      }
+      cleanupPromiseRef.current = cleanupPromiseRef.current.then(() =>
+        cleanupScannerInstance(instance)
+      );
     };
   }, [startSeed]);
 
@@ -149,7 +224,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       });
       setTorchOn(next);
     } catch {
-      // Ignore
+      // Ignore if device refuses torch
     }
   };
 
@@ -173,7 +248,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             Barcode &amp; QR Scanner
           </h2>
           <p className="text-sm text-zinc-400 mt-0.5">
-            Works 100% offline. Matches PartID (SKU), Serial, or Barcode.
+            {activeCameraLabel
+              ? `Using ${activeCameraLabel} · Matches PartID, Serial, or Barcode`
+              : 'Works 100% offline. Matches PartID (SKU), Serial, or Barcode.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -205,13 +282,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left: Camera + Manual Input */}
         <div className="lg:col-span-7 space-y-4">
-          <div className="relative w-full aspect-[4/3] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E] flex items-center justify-center">
-            <div id="reader" className="w-full h-full" />
+          <div className="relative w-full min-h-[320px] sm:min-h-[360px] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E] flex items-center justify-center">
+            <div id="reader" className="w-full min-h-[320px] sm:min-h-[360px]" />
 
             {cameraStatus === 'starting' && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center">
                 <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
-                <p className="text-sm font-medium text-zinc-200">Starting rear camera...</p>
+                <p className="text-sm font-medium text-zinc-200">
+                  Detecting cameras and requesting access...
+                </p>
                 <p className="text-xs text-zinc-400">
                   Supports EAN-13, EAN-8, UPC-A, UPC-E, CODE-128, CODE-39, QR
                 </p>
@@ -220,15 +299,22 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
             {cameraStatus === 'error' && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E] p-6 text-center">
-                <Camera className="w-10 h-10 text-zinc-500" />
-                <p className="text-sm text-zinc-300 max-w-sm">{cameraError}</p>
+                <Camera className="w-10 h-10 text-[#EF4444]" />
+                <div className="max-w-md rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/40 px-4 py-3">
+                  <p className="text-sm font-mono font-semibold text-[#EF4444] break-words">
+                    {cameraError}
+                  </p>
+                </div>
+                <p className="text-xs text-zinc-400 max-w-sm">
+                  Allow camera permission in your browser settings and tap Retry, or enter a code manually below.
+                </p>
                 <button
                   type="button"
                   onClick={() => setStartSeed((s) => s + 1)}
                   className="min-h-[48px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  Request Camera Permission
+                  Retry Camera
                 </button>
               </div>
             )}
