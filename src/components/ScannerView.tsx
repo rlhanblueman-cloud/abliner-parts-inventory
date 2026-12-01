@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   Camera,
+  CameraOff,
   Eye,
   Flashlight,
   Keyboard,
@@ -46,18 +47,42 @@ function formatExactError(err: unknown): string {
   return `Error: ${String(err)}`;
 }
 
-async function stopAndClearScanner(scanner: Html5Qrcode | null): Promise<void> {
-  if (!scanner) return;
-  try {
-    await scanner.stop().catch(() => {});
-  } catch {
-    // stop() throws synchronously if scanner is not running
+function stopMediaTracksInElement(elementId: string): void {
+  const container = document.getElementById(elementId);
+  if (!container) return;
+  const videos = container.querySelectorAll('video');
+  videos.forEach((video) => {
+    const stream = video.srcObject as MediaStream | null;
+    if (stream && typeof stream.getTracks === 'function') {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop failure
+        }
+      });
+    }
+    video.srcObject = null;
+  });
+}
+
+async function releaseScanner(
+  scanner: Html5Qrcode | null,
+  elementId: string
+): Promise<void> {
+  if (scanner) {
+    try {
+      await scanner.stop().catch(() => {});
+    } catch {
+      // stop() throws synchronously if scanner is not running
+    }
+    try {
+      scanner.clear();
+    } catch {
+      // Ignore if DOM was already cleared
+    }
   }
-  try {
-    scanner.clear();
-  } catch {
-    // Ignore if DOM was already cleared
-  }
+  stopMediaTracksInElement(elementId);
 }
 
 export const ScannerView: React.FC<ScannerViewProps> = ({
@@ -68,14 +93,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onAddNewWithCode,
 }) => {
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
-  const runIdRef = useRef(0);
 
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
+  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState('');
-  const [activeCameraLabel, setActiveCameraLabel] = useState('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualInput, setManualInput] = useState('');
@@ -83,149 +104,119 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
 
-  const startCamera = useCallback(async () => {
-    const myRunId = ++runIdRef.current;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const instance = scannerRef.current;
+      scannerRef.current = null;
+      void releaseScanner(instance, 'reader');
+    };
+  }, []);
 
-    const task = async () => {
-      // Clean up any existing scanner instance before starting a new one
-      if (scannerRef.current) {
-        const prev = scannerRef.current;
-        scannerRef.current = null;
-        await stopAndClearScanner(prev);
-      }
-
-      if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-      setCameraActive(false);
-      setCameraStatus('starting');
-      setCameraError('');
-      setActiveCameraLabel('');
+  const handleStopCamera = async () => {
+    const instance = scannerRef.current;
+    scannerRef.current = null;
+    await releaseScanner(instance, 'reader');
+    if (mountedRef.current) {
+      setCameraStatus('idle');
       setTorchSupported(false);
       setTorchOn(false);
+    }
+  };
 
-      // Ensure <div id="reader"> is rendered in the DOM
-      await new Promise<void>((resolve) => {
-        requestAnimationFrame(() => setTimeout(resolve, 60));
+  // Start camera ONLY inside a direct user click handler (no getCameras(), no auto-start)
+  const handleStartCamera = async () => {
+    if (cameraStatus === 'starting') return;
+
+    setCameraStatus('starting');
+    setCameraError('');
+    setTorchSupported(false);
+    setTorchOn(false);
+
+    if (scannerRef.current) {
+      const prev = scannerRef.current;
+      scannerRef.current = null;
+      await releaseScanner(prev, 'reader');
+    } else {
+      stopMediaTracksInElement('reader');
+    }
+
+    if (!mountedRef.current) return;
+
+    const readerEl = document.getElementById('reader');
+    if (!readerEl) {
+      setCameraStatus('error');
+      setCameraError('DOMError: <div id="reader"> container is not mounted.');
+      return;
+    }
+
+    let html5QrCode: Html5Qrcode | null = null;
+
+    try {
+      html5QrCode = new Html5Qrcode('reader', {
+        formatsToSupport: SUPPORTED_FORMATS,
+        verbose: false,
       });
+      scannerRef.current = html5QrCode;
 
-      if (!mountedRef.current || myRunId !== runIdRef.current) return;
+      const config = {
+        fps: 10,
+        qrbox: { width: 250, height: 250 },
+      };
 
-      const readerEl = document.getElementById('reader');
-      if (!readerEl) {
-        setCameraStatus('error');
-        setCameraError('DOMError: <div id="reader"> container is not mounted in the DOM.');
+      const onScanSuccess = (decodedText: string) => {
+        const clean = decodedText.trim();
+        if (!clean) return;
+        setScannedCode(clean);
+        setManualInput(clean);
+        if (typeof navigator !== 'undefined' && navigator.vibrate) {
+          navigator.vibrate(80);
+        }
+      };
+
+      const onScanFailure = () => {
+        // Per-frame decode miss; no-op
+      };
+
+      await html5QrCode.start(
+        { facingMode: 'environment' },
+        config,
+        onScanSuccess,
+        onScanFailure
+      );
+
+      if (!mountedRef.current) {
+        await releaseScanner(html5QrCode, 'reader');
+        if (scannerRef.current === html5QrCode) {
+          scannerRef.current = null;
+        }
         return;
       }
 
-      let html5QrCode: Html5Qrcode | null = null;
+      setCameraStatus('active');
 
       try {
-        // 1. Get available cameras first
-        const cameras = await Html5Qrcode.getCameras();
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-        if (!cameras || cameras.length === 0) {
-          const noCamErr = new Error('No cameras returned by Html5Qrcode.getCameras().');
-          noCamErr.name = 'NotFoundError';
-          throw noCamErr;
+        const caps = html5QrCode.getRunningTrackCapabilities?.() as
+          | { torch?: boolean }
+          | undefined;
+        if (caps && caps.torch) {
+          setTorchSupported(true);
         }
-
-        // Brief pause so hardware camera released by getCameras() is ready for start()
-        await new Promise((r) => setTimeout(r, 150));
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-        // Pick back/environment camera on mobile, or cameras[0] on laptops/webcams
-        const backCam = cameras.find((c) =>
-          /back|rear|environment/i.test(c.label || '')
-        );
-        const chosenCam = backCam ?? cameras[0];
-        const cameraId = chosenCam.id;
-
-        html5QrCode = new Html5Qrcode('reader', {
-          formatsToSupport: SUPPORTED_FORMATS,
-          verbose: false,
-        });
-        scannerRef.current = html5QrCode;
-
-        const onScanSuccess = (decodedText: string) => {
-          const clean = decodedText.trim();
-          if (!clean) return;
-          setScannedCode(clean);
-          setManualInput(clean);
-          if (typeof navigator !== 'undefined' && navigator.vibrate) {
-            navigator.vibrate(80);
-          }
-        };
-
-        const onScanFailure = () => {
-          // Per-frame decode miss
-        };
-
-        await html5QrCode.start(
-          cameraId,
-          {
-            fps: 10,
-            qrbox: { width: 250, height: 250 },
-          },
-          onScanSuccess,
-          onScanFailure
-        );
-
-        if (!mountedRef.current || myRunId !== runIdRef.current) {
-          await stopAndClearScanner(html5QrCode);
-          if (scannerRef.current === html5QrCode) {
-            scannerRef.current = null;
-          }
-          return;
-        }
-
-        setActiveCameraLabel(chosenCam.label || cameraId);
-        setCameraActive(true);
-        setCameraStatus('active');
-
-        try {
-          const caps = html5QrCode.getRunningTrackCapabilities?.() as
-            | { torch?: boolean }
-            | undefined;
-          if (caps && caps.torch) {
-            setTorchSupported(true);
-          }
-        } catch {
-          // Torch capability optional
-        }
-      } catch (err) {
-        console.error('Scanner startup failed:', err);
-        if (html5QrCode) {
-          await stopAndClearScanner(html5QrCode);
-          if (scannerRef.current === html5QrCode) {
-            scannerRef.current = null;
-          }
-        }
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-        setCameraActive(false);
-        setCameraStatus('error');
-        setCameraError(formatExactError(err));
+      } catch {
+        // Torch capability optional
       }
-    };
-
-    lifecycleLockRef.current = lifecycleLockRef.current.then(task, task);
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    startCamera();
-
-    return () => {
-      mountedRef.current = false;
-      runIdRef.current += 1;
-      const instance = scannerRef.current;
-      scannerRef.current = null;
-      lifecycleLockRef.current = lifecycleLockRef.current.then(
-        () => stopAndClearScanner(instance),
-        () => stopAndClearScanner(instance)
-      );
-    };
-  }, [startCamera]);
+    } catch (err) {
+      console.error('Camera start failed:', err);
+      await releaseScanner(html5QrCode, 'reader');
+      if (scannerRef.current === html5QrCode) {
+        scannerRef.current = null;
+      }
+      if (!mountedRef.current) return;
+      setCameraStatus('error');
+      setCameraError(formatExactError(err));
+    }
+  };
 
   const handleToggleTorch = async () => {
     if (!scannerRef.current || !torchSupported) return;
@@ -260,13 +251,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             Barcode &amp; QR Scanner
           </h2>
           <p className="text-sm text-zinc-400 mt-0.5">
-            {activeCameraLabel
-              ? `Camera: ${activeCameraLabel}`
-              : 'Works 100% offline. Matches PartID (SKU), Serial, or Barcode.'}
+            Works 100% offline. Matches PartID (SKU), Serial, or Barcode.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          {cameraActive && torchSupported && (
+          {cameraStatus === 'active' && torchSupported && (
             <button
               type="button"
               onClick={handleToggleTorch}
@@ -280,14 +269,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               {torchOn ? 'Flashlight On' : 'Flashlight'}
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => startCamera()}
-            className="min-h-[44px] px-4 rounded-xl bg-[#1E1E1E] border border-[#2E2E2E] text-sm font-medium text-zinc-200 hover:bg-[#262626] inline-flex items-center gap-2 transition-colors"
-          >
-            <RefreshCw className="w-4 h-4" />
-            {cameraActive ? 'Restart Camera' : 'Start Camera'}
-          </button>
+          {cameraStatus === 'active' && (
+            <button
+              type="button"
+              onClick={handleStopCamera}
+              className="min-h-[44px] px-4 rounded-xl bg-[#1E1E1E] border border-[#2E2E2E] text-sm font-medium text-zinc-200 hover:bg-[#262626] inline-flex items-center gap-2 transition-colors"
+            >
+              <CameraOff className="w-4 h-4" />
+              Stop Camera
+            </button>
+          )}
         </div>
       </div>
 
@@ -295,23 +286,43 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         {/* Left: Camera + Manual Input */}
         <div className="lg:col-span-7 space-y-4">
           <div className="relative w-full min-h-[300px] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E]">
-            {/* Dedicated block container for html5-qrcode */}
             <div id="reader" className="w-full min-h-[300px]" />
+
+            {cameraStatus === 'idle' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center">
+                <div className="w-14 h-14 rounded-2xl bg-[#121212] border border-[#2E2E2E] flex items-center justify-center">
+                  <Camera className="w-7 h-7 text-[#3B82F6]" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-base font-display font-bold text-white">
+                    Camera Ready
+                  </p>
+                  <p className="text-xs text-zinc-400 max-w-xs">
+                    Tap Start Camera to scan EAN-13, EAN-8, UPC, CODE-128, CODE-39, or QR codes.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartCamera}
+                  className="min-h-[52px] px-6 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
+                >
+                  <Camera className="w-5 h-5" />
+                  Start Camera
+                </button>
+              </div>
+            )}
 
             {cameraStatus === 'starting' && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center">
                 <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
                 <p className="text-sm font-medium text-zinc-200">
-                  Starting camera scanner...
-                </p>
-                <p className="text-xs text-zinc-400">
-                  Supports EAN-13, EAN-8, UPC-A, UPC-E, CODE-128, CODE-39, QR
+                  Starting camera...
                 </p>
               </div>
             )}
 
             {cameraStatus === 'error' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E] p-6 text-center">
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center">
                 <Camera className="w-10 h-10 text-red-500" />
                 <div className="max-w-md rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3">
                   <p className="text-sm font-mono font-semibold text-red-500 break-words">
@@ -320,11 +331,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => startCamera()}
-                  className="min-h-[48px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
+                  onClick={handleStartCamera}
+                  className="min-h-[50px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  Start / Retry Camera
+                  Start Camera
                 </button>
               </div>
             )}
@@ -370,7 +381,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
               <h3 className="font-display text-lg font-bold text-white">Ready to Scan</h3>
               <p className="text-sm text-zinc-400">
-                Scan any barcode or QR label, or enter a PartID / Serial manually to jump directly to Stock IN or Stock OUT.
+                Tap Start Camera to scan any barcode or QR label, or enter a PartID / Serial manually to jump directly to Stock IN or Stock OUT.
               </p>
               <div className="pt-2 text-xs text-zinc-500">
                 Formats: EAN-13 · EAN-8 · UPC-A · UPC-E · CODE-128 · CODE-39 · QR

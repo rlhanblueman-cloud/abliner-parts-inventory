@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { Camera, Flashlight, Keyboard, RefreshCw, X } from 'lucide-react';
 
@@ -33,18 +33,42 @@ function formatExactError(err: unknown): string {
   return `Error: ${String(err)}`;
 }
 
-async function stopAndClearScanner(scanner: Html5Qrcode | null): Promise<void> {
-  if (!scanner) return;
-  try {
-    await scanner.stop().catch(() => {});
-  } catch {
-    // stop() throws synchronously if scanner is not running
+function stopMediaTracksInElement(elementId: string): void {
+  const container = document.getElementById(elementId);
+  if (!container) return;
+  const videos = container.querySelectorAll('video');
+  videos.forEach((video) => {
+    const stream = video.srcObject as MediaStream | null;
+    if (stream && typeof stream.getTracks === 'function') {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore
+        }
+      });
+    }
+    video.srcObject = null;
+  });
+}
+
+async function releaseScanner(
+  scanner: Html5Qrcode | null,
+  elementId: string
+): Promise<void> {
+  if (scanner) {
+    try {
+      await scanner.stop().catch(() => {});
+    } catch {
+      // stop() throws synchronously if scanner is not running
+    }
+    try {
+      scanner.clear();
+    } catch {
+      // Ignore
+    }
   }
-  try {
-    scanner.clear();
-  } catch {
-    // Ignore if DOM already cleared
-  }
+  stopMediaTracksInElement(elementId);
 }
 
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
@@ -55,150 +79,127 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onClose,
 }) => {
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(false);
-  const runIdRef = useRef(0);
   const handledRef = useRef(false);
   const onDetectedRef = useRef(onDetected);
   onDetectedRef.current = onDetected;
 
-  const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
+  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [manualCode, setManualCode] = useState('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
-  const startScanner = useCallback(async () => {
-    const myRunId = ++runIdRef.current;
-
-    const task = async () => {
-      if (scannerRef.current) {
-        const prev = scannerRef.current;
-        scannerRef.current = null;
-        await stopAndClearScanner(prev);
-      }
-
-      if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-      handledRef.current = false;
-      setCameraStatus('starting');
+  useEffect(() => {
+    if (!isOpen) {
+      const instance = scannerRef.current;
+      scannerRef.current = null;
+      void releaseScanner(instance, 'modal-reader');
+      setCameraStatus('idle');
       setErrorMessage('');
       setTorchSupported(false);
       setTorchOn(false);
+      return;
+    }
 
-      const elementId = 'modal-reader';
-
-      await new Promise<void>((resolve) => {
-        requestAnimationFrame(() => setTimeout(resolve, 60));
-      });
-      if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-      if (!document.getElementById(elementId)) {
-        setCameraStatus('error');
-        setErrorMessage('DOMError: <div id="modal-reader"> container not mounted in DOM.');
-        return;
-      }
-
-      let html5QrCode: Html5Qrcode | null = null;
-
-      try {
-        const cameras = await Html5Qrcode.getCameras();
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-        if (!cameras || cameras.length === 0) {
-          const noCamErr = new Error('No cameras returned by Html5Qrcode.getCameras().');
-          noCamErr.name = 'NotFoundError';
-          throw noCamErr;
-        }
-
-        await new Promise((r) => setTimeout(r, 150));
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-
-        const backCamera = cameras.find((c) =>
-          /back|rear|environment/i.test(c.label || '')
-        );
-        const cameraId = (backCamera ?? cameras[0]).id;
-
-        html5QrCode = new Html5Qrcode(elementId, {
-          formatsToSupport: SUPPORTED_FORMATS,
-          verbose: false,
-        });
-        scannerRef.current = html5QrCode;
-
-        await html5QrCode.start(
-          cameraId,
-          {
-            fps: 10,
-            qrbox: { width: 250, height: 250 },
-          },
-          (decodedText) => {
-            if (handledRef.current) return;
-            handledRef.current = true;
-            const trimmed = decodedText.trim();
-            stopAndClearScanner(html5QrCode).finally(() => {
-              if (scannerRef.current === html5QrCode) {
-                scannerRef.current = null;
-              }
-              onDetectedRef.current(trimmed);
-            });
-          },
-          () => {
-            // Per-frame miss
-          }
-        );
-
-        if (!mountedRef.current || myRunId !== runIdRef.current) {
-          await stopAndClearScanner(html5QrCode);
-          if (scannerRef.current === html5QrCode) {
-            scannerRef.current = null;
-          }
-          return;
-        }
-
-        setCameraStatus('active');
-        try {
-          const track = html5QrCode.getRunningTrackCapabilities?.() as
-            | { torch?: boolean }
-            | undefined;
-          if (track && track.torch) {
-            setTorchSupported(true);
-          }
-        } catch {
-          // Torch optional
-        }
-      } catch (err) {
-        console.error('Modal scanner startup failed:', err);
-        if (html5QrCode) {
-          await stopAndClearScanner(html5QrCode);
-          if (scannerRef.current === html5QrCode) {
-            scannerRef.current = null;
-          }
-        }
-        if (!mountedRef.current || myRunId !== runIdRef.current) return;
-        setCameraStatus('error');
-        setErrorMessage(formatExactError(err));
-      }
-    };
-
-    lifecycleLockRef.current = lifecycleLockRef.current.then(task, task);
-  }, []);
-
-  useEffect(() => {
-    if (!isOpen) return;
     mountedRef.current = true;
-    startScanner();
+    handledRef.current = false;
 
     return () => {
       mountedRef.current = false;
-      runIdRef.current += 1;
       const instance = scannerRef.current;
       scannerRef.current = null;
-      lifecycleLockRef.current = lifecycleLockRef.current.then(
-        () => stopAndClearScanner(instance),
-        () => stopAndClearScanner(instance)
-      );
+      void releaseScanner(instance, 'modal-reader');
     };
-  }, [isOpen, startScanner]);
+  }, [isOpen]);
+
+  // Start camera ONLY inside direct user click handler (no getCameras(), no auto-start)
+  const handleStartCamera = async () => {
+    if (cameraStatus === 'starting') return;
+
+    handledRef.current = false;
+    setCameraStatus('starting');
+    setErrorMessage('');
+    setTorchSupported(false);
+    setTorchOn(false);
+
+    if (scannerRef.current) {
+      const prev = scannerRef.current;
+      scannerRef.current = null;
+      await releaseScanner(prev, 'modal-reader');
+    } else {
+      stopMediaTracksInElement('modal-reader');
+    }
+
+    if (!mountedRef.current) return;
+
+    if (!document.getElementById('modal-reader')) {
+      setCameraStatus('error');
+      setErrorMessage('DOMError: <div id="modal-reader"> container not mounted.');
+      return;
+    }
+
+    let html5QrCode: Html5Qrcode | null = null;
+
+    try {
+      html5QrCode = new Html5Qrcode('modal-reader', {
+        formatsToSupport: SUPPORTED_FORMATS,
+        verbose: false,
+      });
+      scannerRef.current = html5QrCode;
+
+      await html5QrCode.start(
+        { facingMode: 'environment' },
+        {
+          fps: 10,
+          qrbox: { width: 250, height: 250 },
+        },
+        (decodedText) => {
+          if (handledRef.current) return;
+          handledRef.current = true;
+          const trimmed = decodedText.trim();
+          releaseScanner(html5QrCode, 'modal-reader').finally(() => {
+            if (scannerRef.current === html5QrCode) {
+              scannerRef.current = null;
+            }
+            onDetectedRef.current(trimmed);
+          });
+        },
+        () => {
+          // Per-frame miss
+        }
+      );
+
+      if (!mountedRef.current) {
+        await releaseScanner(html5QrCode, 'modal-reader');
+        if (scannerRef.current === html5QrCode) {
+          scannerRef.current = null;
+        }
+        return;
+      }
+
+      setCameraStatus('active');
+      try {
+        const track = html5QrCode.getRunningTrackCapabilities?.() as
+          | { torch?: boolean }
+          | undefined;
+        if (track && track.torch) {
+          setTorchSupported(true);
+        }
+      } catch {
+        // Torch optional
+      }
+    } catch (err) {
+      console.error('Modal camera start failed:', err);
+      await releaseScanner(html5QrCode, 'modal-reader');
+      if (scannerRef.current === html5QrCode) {
+        scannerRef.current = null;
+      }
+      if (!mountedRef.current) return;
+      setCameraStatus('error');
+      setErrorMessage(formatExactError(err));
+    }
+  };
 
   const toggleTorch = async () => {
     if (!scannerRef.current || !torchSupported) return;
@@ -249,10 +250,27 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         <div className="relative w-full min-h-[300px] rounded-xl overflow-hidden bg-[#121212] border border-[#2E2E2E]">
           <div id="modal-reader" className="w-full min-h-[300px]" />
 
+          {cameraStatus === 'idle' && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#121212] text-zinc-300 p-5 text-center">
+              <Camera className="w-9 h-9 text-[#3B82F6]" />
+              <p className="text-xs text-zinc-400 max-w-xs">
+                Tap Start Camera to activate the barcode &amp; QR scanner.
+              </p>
+              <button
+                type="button"
+                onClick={handleStartCamera}
+                className="min-h-[48px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-sm font-bold text-white inline-flex items-center gap-2 transition-colors"
+              >
+                <Camera className="w-4 h-4" />
+                Start Camera
+              </button>
+            </div>
+          )}
+
           {cameraStatus === 'starting' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#121212]/90 text-zinc-300 p-4 text-center">
               <Camera className="w-8 h-8 text-[#3B82F6] animate-pulse" />
-              <p className="text-sm font-medium">Starting camera scanner...</p>
+              <p className="text-sm font-medium">Starting camera...</p>
             </div>
           )}
 
@@ -266,11 +284,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => startScanner()}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#262626] hover:bg-[#303030] text-sm font-medium text-white inline-flex items-center gap-2 transition-colors"
+                onClick={handleStartCamera}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-sm font-bold text-white inline-flex items-center gap-2 transition-colors"
               >
                 <RefreshCw className="w-4 h-4" />
-                Start / Retry Camera
+                Start Camera
               </button>
             </div>
           )}
