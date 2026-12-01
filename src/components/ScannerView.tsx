@@ -11,6 +11,7 @@ import {
   PackagePlus,
   RefreshCw,
   ScanBarcode,
+  SwitchCamera,
   XCircle,
 } from 'lucide-react';
 import { StockItem } from '../types/inventory';
@@ -23,6 +24,13 @@ interface ScannerViewProps {
   onViewProduct: (item: StockItem) => void;
   onAddNewWithCode: (code: string) => void;
 }
+
+interface CameraOption {
+  id: string;
+  label: string;
+}
+
+const PREFERRED_CAMERA_STORAGE_KEY = 'abliner_preferred_camera_id';
 
 const SUPPORTED_FORMATS = [
   Html5QrcodeSupportedFormats.EAN_13,
@@ -58,7 +66,7 @@ function stopMediaTracksInElement(elementId: string): void {
         try {
           t.stop();
         } catch {
-          // Ignore track stop failure
+          // Ignore
         }
       });
     }
@@ -85,6 +93,29 @@ async function releaseScanner(
   stopMediaTracksInElement(elementId);
 }
 
+async function listCamerasAfterPermission(): Promise<CameraOption[]> {
+  // While a stream is active, enumerateDevices returns all camera labels without opening a second stream
+  if (navigator.mediaDevices?.enumerateDevices) {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoInputs = devices
+      .filter((d) => d.kind === 'videoinput' && d.deviceId)
+      .map((d, index) => ({
+        id: d.deviceId,
+        label: d.label?.trim() || `Camera ${index}`,
+      }));
+    if (videoInputs.length > 0 && videoInputs.some((v) => !v.label.startsWith('Camera '))) {
+      return videoInputs;
+    }
+  }
+
+  // Fallback to Html5Qrcode.getCameras() once permission has been granted
+  const cams = await Html5Qrcode.getCameras();
+  return cams.map((c, index) => ({
+    id: c.id,
+    label: c.label?.trim() || `Camera ${index}`,
+  }));
+}
+
 export const ScannerView: React.FC<ScannerViewProps> = ({
   stocks,
   onGoStockIn,
@@ -97,6 +128,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState('');
+  const [cameras, setCameras] = useState<CameraOption[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PREFERRED_CAMERA_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualInput, setManualInput] = useState('');
@@ -125,8 +164,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   };
 
-  // Start camera ONLY inside a direct user click handler (no getCameras(), no auto-start)
-  const handleStartCamera = async () => {
+  const startWithTarget = async (cameraIdOverride?: string) => {
     if (cameraStatus === 'starting') return;
 
     setCameraStatus('starting');
@@ -138,6 +176,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const prev = scannerRef.current;
       scannerRef.current = null;
       await releaseScanner(prev, 'reader');
+      // Give Android camera HAL a brief moment to release the previous lens
+      await new Promise((r) => setTimeout(r, 150));
     } else {
       stopMediaTracksInElement('reader');
     }
@@ -150,6 +190,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setCameraError('DOMError: <div id="reader"> container is not mounted.');
       return;
     }
+
+    const targetCameraId = cameraIdOverride ?? selectedCameraId;
+    const cameraIdOrConfig: string | MediaTrackConstraints = targetCameraId
+      ? targetCameraId
+      : { facingMode: 'environment' };
 
     let html5QrCode: Html5Qrcode | null = null;
 
@@ -180,7 +225,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       };
 
       await html5QrCode.start(
-        { facingMode: 'environment' },
+        cameraIdOrConfig,
         config,
         onScanSuccess,
         onScanFailure
@@ -206,6 +251,26 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       } catch {
         // Torch capability optional
       }
+
+      // Now that permission is granted, populate camera selector dropdown
+      try {
+        const runningSettings = html5QrCode.getRunningTrackSettings?.() as
+          | { deviceId?: string }
+          | undefined;
+        const availableCameras = await listCamerasAfterPermission();
+        if (mountedRef.current && availableCameras.length > 0) {
+          setCameras(availableCameras);
+          const activeId =
+            targetCameraId ||
+            runningSettings?.deviceId ||
+            availableCameras[0].id;
+          if (activeId && availableCameras.some((c) => c.id === activeId)) {
+            setSelectedCameraId(activeId);
+          }
+        }
+      } catch {
+        // Camera selector enumeration optional if device restricts enumerateDevices
+      }
     } catch (err) {
       console.error('Camera start failed:', err);
       await releaseScanner(html5QrCode, 'reader');
@@ -213,6 +278,61 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         scannerRef.current = null;
       }
       if (!mountedRef.current) return;
+
+      // If a stale saved cameraId failed, clear it so next tap uses default facingMode
+      if (targetCameraId && !cameraIdOverride) {
+        setSelectedCameraId('');
+        try {
+          localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+      }
+
+      setCameraStatus('error');
+      setCameraError(formatExactError(err));
+    }
+  };
+
+  const handleStartCamera = () => {
+    void startWithTarget();
+  };
+
+  const handleCameraSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const newCameraId = e.target.value;
+    setSelectedCameraId(newCameraId);
+    try {
+      if (newCameraId) {
+        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newCameraId);
+      } else {
+        localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    void startWithTarget(newCameraId);
+  };
+
+  const handleRefreshCameras = async () => {
+    const wasActive = cameraStatus === 'active';
+    if (wasActive) {
+      await handleStopCamera();
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    try {
+      const cams = await Html5Qrcode.getCameras();
+      const mapped = cams.map((c, index) => ({
+        id: c.id,
+        label: c.label?.trim() || `Camera ${index}`,
+      }));
+      setCameras(mapped);
+      if (mapped.length > 0) {
+        const nextId =
+          mapped.find((c) => c.id === selectedCameraId)?.id || mapped[0].id;
+        setSelectedCameraId(nextId);
+        void startWithTarget(nextId);
+      }
+    } catch (err) {
       setCameraStatus('error');
       setCameraError(formatExactError(err));
     }
@@ -283,8 +403,42 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left: Camera + Manual Input */}
+        {/* Left: Camera Selector + Camera Box + Manual Input */}
         <div className="lg:col-span-7 space-y-4">
+          {/* Camera Selector Dropdown (shown after permission / cameras discovered) */}
+          {cameras.length > 0 && (
+            <div className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="scanner-camera-select"
+                  className="flex items-center gap-2 text-xs font-medium text-zinc-400"
+                >
+                  <SwitchCamera className="w-4 h-4 text-[#3B82F6]" />
+                  Switch Camera Lens ({cameras.length} detected)
+                </label>
+                <button
+                  type="button"
+                  onClick={handleRefreshCameras}
+                  className="text-xs font-semibold text-[#3B82F6] hover:underline"
+                >
+                  Refresh List
+                </button>
+              </div>
+              <select
+                id="scanner-camera-select"
+                value={selectedCameraId}
+                onChange={handleCameraSelectChange}
+                className="w-full min-h-[48px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white text-sm font-medium focus:outline-none focus:border-[#3B82F6]"
+              >
+                {cameras.map((cam, idx) => (
+                  <option key={cam.id} value={cam.id}>
+                    {`Camera ${idx}: ${cam.label}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="relative w-full min-h-[300px] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E]">
             <div id="reader" className="w-full min-h-[300px]" />
 

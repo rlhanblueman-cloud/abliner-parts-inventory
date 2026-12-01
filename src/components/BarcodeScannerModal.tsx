@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
-import { Camera, Flashlight, Keyboard, RefreshCw, X } from 'lucide-react';
+import { Camera, Flashlight, Keyboard, RefreshCw, SwitchCamera, X } from 'lucide-react';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
@@ -9,6 +9,13 @@ interface BarcodeScannerModalProps {
   onDetected: (code: string) => void;
   onClose: () => void;
 }
+
+interface CameraOption {
+  id: string;
+  label: string;
+}
+
+const PREFERRED_CAMERA_STORAGE_KEY = 'abliner_preferred_camera_id';
 
 const SUPPORTED_FORMATS = [
   Html5QrcodeSupportedFormats.EAN_13,
@@ -71,6 +78,27 @@ async function releaseScanner(
   stopMediaTracksInElement(elementId);
 }
 
+async function listCamerasAfterPermission(): Promise<CameraOption[]> {
+  if (navigator.mediaDevices?.enumerateDevices) {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoInputs = devices
+      .filter((d) => d.kind === 'videoinput' && d.deviceId)
+      .map((d, index) => ({
+        id: d.deviceId,
+        label: d.label?.trim() || `Camera ${index}`,
+      }));
+    if (videoInputs.length > 0 && videoInputs.some((v) => !v.label.startsWith('Camera '))) {
+      return videoInputs;
+    }
+  }
+
+  const cams = await Html5Qrcode.getCameras();
+  return cams.map((c, index) => ({
+    id: c.id,
+    label: c.label?.trim() || `Camera ${index}`,
+  }));
+}
+
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   isOpen,
   title = 'Scan Barcode or QR Code',
@@ -86,6 +114,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [cameras, setCameras] = useState<CameraOption[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PREFERRED_CAMERA_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [manualCode, setManualCode] = useState('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
@@ -113,8 +149,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     };
   }, [isOpen]);
 
-  // Start camera ONLY inside direct user click handler (no getCameras(), no auto-start)
-  const handleStartCamera = async () => {
+  const startWithTarget = async (cameraIdOverride?: string) => {
     if (cameraStatus === 'starting') return;
 
     handledRef.current = false;
@@ -127,6 +162,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       const prev = scannerRef.current;
       scannerRef.current = null;
       await releaseScanner(prev, 'modal-reader');
+      await new Promise((r) => setTimeout(r, 150));
     } else {
       stopMediaTracksInElement('modal-reader');
     }
@@ -139,6 +175,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       return;
     }
 
+    const targetCameraId = cameraIdOverride ?? selectedCameraId;
+    const cameraIdOrConfig: string | MediaTrackConstraints = targetCameraId
+      ? targetCameraId
+      : { facingMode: 'environment' };
+
     let html5QrCode: Html5Qrcode | null = null;
 
     try {
@@ -149,7 +190,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       scannerRef.current = html5QrCode;
 
       await html5QrCode.start(
-        { facingMode: 'environment' },
+        cameraIdOrConfig,
         {
           fps: 10,
           qrbox: { width: 250, height: 250 },
@@ -189,6 +230,25 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       } catch {
         // Torch optional
       }
+
+      try {
+        const runningSettings = html5QrCode.getRunningTrackSettings?.() as
+          | { deviceId?: string }
+          | undefined;
+        const availableCameras = await listCamerasAfterPermission();
+        if (mountedRef.current && availableCameras.length > 0) {
+          setCameras(availableCameras);
+          const activeId =
+            targetCameraId ||
+            runningSettings?.deviceId ||
+            availableCameras[0].id;
+          if (activeId && availableCameras.some((c) => c.id === activeId)) {
+            setSelectedCameraId(activeId);
+          }
+        }
+      } catch {
+        // Camera list optional
+      }
     } catch (err) {
       console.error('Modal camera start failed:', err);
       await releaseScanner(html5QrCode, 'modal-reader');
@@ -196,9 +256,38 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         scannerRef.current = null;
       }
       if (!mountedRef.current) return;
+
+      if (targetCameraId && !cameraIdOverride) {
+        setSelectedCameraId('');
+        try {
+          localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+      }
+
       setCameraStatus('error');
       setErrorMessage(formatExactError(err));
     }
+  };
+
+  const handleStartCamera = () => {
+    void startWithTarget();
+  };
+
+  const handleCameraSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const newCameraId = e.target.value;
+    setSelectedCameraId(newCameraId);
+    try {
+      if (newCameraId) {
+        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newCameraId);
+      } else {
+        localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore
+    }
+    void startWithTarget(newCameraId);
   };
 
   const toggleTorch = async () => {
@@ -245,6 +334,31 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {/* Camera Selector Dropdown (shown after permission / cameras discovered) */}
+        {cameras.length > 0 && (
+          <div className="mb-3 space-y-1.5">
+            <label
+              htmlFor="modal-camera-select"
+              className="flex items-center gap-2 text-xs font-medium text-zinc-400"
+            >
+              <SwitchCamera className="w-4 h-4 text-[#3B82F6]" />
+              Switch Camera Lens ({cameras.length} detected)
+            </label>
+            <select
+              id="modal-camera-select"
+              value={selectedCameraId}
+              onChange={handleCameraSelectChange}
+              className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white text-sm font-medium focus:outline-none focus:border-[#3B82F6]"
+            >
+              {cameras.map((cam, idx) => (
+                <option key={cam.id} value={cam.id}>
+                  {`Camera ${idx}: ${cam.label}`}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Camera Viewport */}
         <div className="relative w-full min-h-[300px] rounded-xl overflow-hidden bg-[#121212] border border-[#2E2E2E]">

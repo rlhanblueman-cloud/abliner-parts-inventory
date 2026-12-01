@@ -57,6 +57,7 @@
 #modal-reader video {
   width: 100% !important;
   height: auto !important;
-  display: block;
+  display: block !important;
+  object-fit: cover;
   border-radius: 12px;
 }
