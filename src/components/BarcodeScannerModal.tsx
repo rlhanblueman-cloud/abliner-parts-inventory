@@ -1,6 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { Camera, Flashlight, Keyboard, RefreshCw, SwitchCamera, X } from 'lucide-react';
+import {
+  CameraDeviceOption,
+  ContinuousDecodeHandle,
+  enumerateVideoCameras,
+  formatCameraError,
+  startContinuousVideoDecoder,
+  stopMediaStream,
+} from '../utils/barcodeScanner';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
@@ -10,94 +17,7 @@ interface BarcodeScannerModalProps {
   onClose: () => void;
 }
 
-interface CameraOption {
-  id: string;
-  label: string;
-}
-
 const PREFERRED_CAMERA_STORAGE_KEY = 'abliner_preferred_camera_id';
-
-const SUPPORTED_FORMATS = [
-  Html5QrcodeSupportedFormats.EAN_13,
-  Html5QrcodeSupportedFormats.EAN_8,
-  Html5QrcodeSupportedFormats.UPC_A,
-  Html5QrcodeSupportedFormats.UPC_E,
-  Html5QrcodeSupportedFormats.CODE_128,
-  Html5QrcodeSupportedFormats.CODE_39,
-  Html5QrcodeSupportedFormats.QR_CODE,
-];
-
-function formatExactError(err: unknown): string {
-  if (err && typeof err === 'object') {
-    const errObj = err as { name?: unknown; message?: unknown };
-    const name = typeof errObj.name === 'string' && errObj.name ? errObj.name : 'Error';
-    const message =
-      typeof errObj.message === 'string' && errObj.message
-        ? errObj.message
-        : String(err);
-    return `${name}: ${message}`;
-  }
-  return `Error: ${String(err)}`;
-}
-
-function stopMediaTracksInElement(elementId: string): void {
-  const container = document.getElementById(elementId);
-  if (!container) return;
-  const videos = container.querySelectorAll('video');
-  videos.forEach((video) => {
-    const stream = video.srcObject as MediaStream | null;
-    if (stream && typeof stream.getTracks === 'function') {
-      stream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {
-          // Ignore
-        }
-      });
-    }
-    video.srcObject = null;
-  });
-}
-
-async function releaseScanner(
-  scanner: Html5Qrcode | null,
-  elementId: string
-): Promise<void> {
-  if (scanner) {
-    try {
-      await scanner.stop().catch(() => {});
-    } catch {
-      // stop() throws synchronously if scanner is not running
-    }
-    try {
-      scanner.clear();
-    } catch {
-      // Ignore
-    }
-  }
-  stopMediaTracksInElement(elementId);
-}
-
-async function listCamerasAfterPermission(): Promise<CameraOption[]> {
-  if (navigator.mediaDevices?.enumerateDevices) {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const videoInputs = devices
-      .filter((d) => d.kind === 'videoinput' && d.deviceId)
-      .map((d, index) => ({
-        id: d.deviceId,
-        label: d.label?.trim() || `Camera ${index}`,
-      }));
-    if (videoInputs.length > 0 && videoInputs.some((v) => !v.label.startsWith('Camera '))) {
-      return videoInputs;
-    }
-  }
-
-  const cams = await Html5Qrcode.getCameras();
-  return cams.map((c, index) => ({
-    id: c.id,
-    label: c.label?.trim() || `Camera ${index}`,
-  }));
-}
 
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   isOpen,
@@ -106,7 +26,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onDetected,
   onClose,
 }) => {
-  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const decoderRef = useRef<ContinuousDecodeHandle | null>(null);
   const mountedRef = useRef(false);
   const handledRef = useRef(false);
   const onDetectedRef = useRef(onDetected);
@@ -114,8 +36,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState<string>('');
-  const [cameras, setCameras] = useState<CameraOption[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+  const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
     try {
       return localStorage.getItem(PREFERRED_CAMERA_STORAGE_KEY) || '';
     } catch {
@@ -126,11 +48,23 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
+  const cleanupActiveStream = () => {
+    if (decoderRef.current) {
+      decoderRef.current.stop();
+      decoderRef.current = null;
+    }
+    if (streamRef.current) {
+      stopMediaStream(streamRef.current);
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
   useEffect(() => {
     if (!isOpen) {
-      const instance = scannerRef.current;
-      scannerRef.current = null;
-      void releaseScanner(instance, 'modal-reader');
+      cleanupActiveStream();
       setCameraStatus('idle');
       setErrorMessage('');
       setTorchSupported(false);
@@ -143,13 +77,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
     return () => {
       mountedRef.current = false;
-      const instance = scannerRef.current;
-      scannerRef.current = null;
-      void releaseScanner(instance, 'modal-reader');
+      cleanupActiveStream();
     };
   }, [isOpen]);
 
-  const startWithTarget = async (cameraIdOverride?: string) => {
+  const startCameraStream = async (deviceIdOverride?: string) => {
     if (cameraStatus === 'starting') return;
 
     handledRef.current = false;
@@ -158,107 +90,103 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     setTorchSupported(false);
     setTorchOn(false);
 
-    if (scannerRef.current) {
-      const prev = scannerRef.current;
-      scannerRef.current = null;
-      await releaseScanner(prev, 'modal-reader');
+    const hadActiveStream = Boolean(streamRef.current);
+    cleanupActiveStream();
+    if (hadActiveStream) {
       await new Promise((r) => setTimeout(r, 150));
-    } else {
-      stopMediaTracksInElement('modal-reader');
     }
 
     if (!mountedRef.current) return;
 
-    if (!document.getElementById('modal-reader')) {
+    const videoEl = videoRef.current;
+    if (!videoEl) {
       setCameraStatus('error');
-      setErrorMessage('DOMError: <div id="modal-reader"> container not mounted.');
+      setErrorMessage('DOMError: <video> element is not mounted.');
       return;
     }
 
-    const targetCameraId = cameraIdOverride ?? selectedCameraId;
-    const cameraIdOrConfig: string | MediaTrackConstraints = targetCameraId
-      ? targetCameraId
-      : { facingMode: 'environment' };
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraStatus('error');
+      setErrorMessage('NotSupportedError: navigator.mediaDevices.getUserMedia is unavailable (requires HTTPS).');
+      return;
+    }
 
-    let html5QrCode: Html5Qrcode | null = null;
+    const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
 
     try {
-      html5QrCode = new Html5Qrcode('modal-reader', {
-        formatsToSupport: SUPPORTED_FORMATS,
-        verbose: false,
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: targetDeviceId
+          ? { deviceId: { exact: targetDeviceId } }
+          : { facingMode: 'environment' },
+        audio: false,
       });
-      scannerRef.current = html5QrCode;
-
-      await html5QrCode.start(
-        cameraIdOrConfig,
-        {
-          fps: 10,
-          qrbox: { width: 250, height: 250 },
-        },
-        (decodedText) => {
-          if (handledRef.current) return;
-          handledRef.current = true;
-          const trimmed = decodedText.trim();
-          releaseScanner(html5QrCode, 'modal-reader').finally(() => {
-            if (scannerRef.current === html5QrCode) {
-              scannerRef.current = null;
-            }
-            onDetectedRef.current(trimmed);
-          });
-        },
-        () => {
-          // Per-frame miss
-        }
-      );
 
       if (!mountedRef.current) {
-        await releaseScanner(html5QrCode, 'modal-reader');
-        if (scannerRef.current === html5QrCode) {
-          scannerRef.current = null;
-        }
+        stopMediaStream(stream);
+        return;
+      }
+
+      streamRef.current = stream;
+      videoEl.srcObject = stream;
+      await videoEl.play();
+
+      if (!mountedRef.current) {
+        cleanupActiveStream();
         return;
       }
 
       setCameraStatus('active');
-      try {
-        const track = html5QrCode.getRunningTrackCapabilities?.() as
-          | { torch?: boolean }
-          | undefined;
-        if (track && track.torch) {
-          setTorchSupported(true);
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        try {
+          const caps = videoTrack.getCapabilities?.() as { torch?: boolean } | undefined;
+          if (caps && caps.torch) {
+            setTorchSupported(true);
+          }
+        } catch {
+          // Torch optional
         }
-      } catch {
-        // Torch optional
       }
 
       try {
-        const runningSettings = html5QrCode.getRunningTrackSettings?.() as
-          | { deviceId?: string }
-          | undefined;
-        const availableCameras = await listCamerasAfterPermission();
+        const availableCameras = await enumerateVideoCameras();
         if (mountedRef.current && availableCameras.length > 0) {
           setCameras(availableCameras);
-          const activeId =
-            targetCameraId ||
-            runningSettings?.deviceId ||
-            availableCameras[0].id;
-          if (activeId && availableCameras.some((c) => c.id === activeId)) {
-            setSelectedCameraId(activeId);
+          const runningDeviceId =
+            targetDeviceId || videoTrack?.getSettings?.()?.deviceId || availableCameras[0].deviceId;
+          if (
+            runningDeviceId &&
+            availableCameras.some((c) => c.deviceId === runningDeviceId)
+          ) {
+            setSelectedDeviceId(runningDeviceId);
           }
         }
       } catch {
-        // Camera list optional
+        // Optional enumeration
       }
+
+      const decodeHandle = await startContinuousVideoDecoder(videoEl, (code) => {
+        if (!mountedRef.current || handledRef.current) return;
+        handledRef.current = true;
+        cleanupActiveStream();
+        onDetectedRef.current(code);
+      });
+
+      if (!mountedRef.current || handledRef.current) {
+        decodeHandle.stop();
+        cleanupActiveStream();
+        return;
+      }
+
+      decoderRef.current = decodeHandle;
     } catch (err) {
-      console.error('Modal camera start failed:', err);
-      await releaseScanner(html5QrCode, 'modal-reader');
-      if (scannerRef.current === html5QrCode) {
-        scannerRef.current = null;
-      }
+      console.error('Modal direct video camera start failed:', err);
+      cleanupActiveStream();
       if (!mountedRef.current) return;
 
-      if (targetCameraId && !cameraIdOverride) {
-        setSelectedCameraId('');
+      if (targetDeviceId && deviceIdOverride === undefined) {
+        setSelectedDeviceId('');
         try {
           localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
         } catch {
@@ -267,34 +195,35 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       }
 
       setCameraStatus('error');
-      setErrorMessage(formatExactError(err));
+      setErrorMessage(formatCameraError(err));
     }
   };
 
   const handleStartCamera = () => {
-    void startWithTarget();
+    void startCameraStream();
   };
 
   const handleCameraSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const newCameraId = e.target.value;
-    setSelectedCameraId(newCameraId);
+    const newDeviceId = e.target.value;
+    setSelectedDeviceId(newDeviceId);
     try {
-      if (newCameraId) {
-        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newCameraId);
+      if (newDeviceId) {
+        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newDeviceId);
       } else {
         localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
       }
     } catch {
       // Ignore
     }
-    void startWithTarget(newCameraId);
+    void startCameraStream(newDeviceId);
   };
 
   const toggleTorch = async () => {
-    if (!scannerRef.current || !torchSupported) return;
+    const videoTrack = streamRef.current?.getVideoTracks()?.[0];
+    if (!videoTrack || !torchSupported) return;
     try {
       const next = !torchOn;
-      await scannerRef.current.applyVideoConstraints({
+      await videoTrack.applyConstraints({
         advanced: [{ torch: next } as unknown as MediaTrackConstraintSet],
       });
       setTorchOn(next);
@@ -307,6 +236,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     e.preventDefault();
     const cleaned = manualCode.trim();
     if (!cleaned) return;
+    cleanupActiveStream();
     onDetectedRef.current(cleaned);
   };
 
@@ -327,7 +257,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              cleanupActiveStream();
+              onClose();
+            }}
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#262626] text-zinc-300 hover:text-white hover:bg-[#303030] transition-colors shrink-0"
             aria-label="Close scanner"
           >
@@ -347,12 +280,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             </label>
             <select
               id="modal-camera-select"
-              value={selectedCameraId}
+              value={selectedDeviceId}
               onChange={handleCameraSelectChange}
               className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white text-sm font-medium focus:outline-none focus:border-[#3B82F6]"
             >
               {cameras.map((cam, idx) => (
-                <option key={cam.id} value={cam.id}>
+                <option key={cam.deviceId} value={cam.deviceId}>
                   {`Camera ${idx}: ${cam.label}`}
                 </option>
               ))}
@@ -360,9 +293,27 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           </div>
         )}
 
-        {/* Camera Viewport */}
-        <div className="relative w-full min-h-[300px] rounded-xl overflow-hidden bg-[#121212] border border-[#2E2E2E]">
-          <div id="modal-reader" className="w-full min-h-[300px]" />
+        {/* Direct HTML5 Video Viewport */}
+        <div className="relative w-full h-[300px] rounded-xl overflow-hidden bg-black border border-[#2E2E2E]">
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            style={{
+              width: '100%',
+              height: '300px',
+              objectFit: 'cover',
+              backgroundColor: '#000',
+              borderRadius: '12px',
+            }}
+          />
+
+          {cameraStatus === 'active' && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="w-56 h-36 rounded-xl border-2 border-[#3B82F6]/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+            </div>
+          )}
 
           {cameraStatus === 'idle' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#121212] text-zinc-300 p-5 text-center">
@@ -384,7 +335,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           {cameraStatus === 'starting' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#121212]/90 text-zinc-300 p-4 text-center">
               <Camera className="w-8 h-8 text-[#3B82F6] animate-pulse" />
-              <p className="text-sm font-medium">Starting camera...</p>
+              <p className="text-sm font-medium">Starting camera stream...</p>
             </div>
           )}
 

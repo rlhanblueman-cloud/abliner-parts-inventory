@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -15,6 +14,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import { StockItem } from '../types/inventory';
+import {
+  CameraDeviceOption,
+  ContinuousDecodeHandle,
+  enumerateVideoCameras,
+  formatCameraError,
+  startContinuousVideoDecoder,
+  stopMediaStream,
+} from '../utils/barcodeScanner';
 import { findProductByCode, formatQty } from '../utils/formatters';
 
 interface ScannerViewProps {
@@ -25,96 +32,7 @@ interface ScannerViewProps {
   onAddNewWithCode: (code: string) => void;
 }
 
-interface CameraOption {
-  id: string;
-  label: string;
-}
-
 const PREFERRED_CAMERA_STORAGE_KEY = 'abliner_preferred_camera_id';
-
-const SUPPORTED_FORMATS = [
-  Html5QrcodeSupportedFormats.EAN_13,
-  Html5QrcodeSupportedFormats.EAN_8,
-  Html5QrcodeSupportedFormats.UPC_A,
-  Html5QrcodeSupportedFormats.UPC_E,
-  Html5QrcodeSupportedFormats.CODE_128,
-  Html5QrcodeSupportedFormats.CODE_39,
-  Html5QrcodeSupportedFormats.QR_CODE,
-];
-
-function formatExactError(err: unknown): string {
-  if (err && typeof err === 'object') {
-    const errObj = err as { name?: unknown; message?: unknown };
-    const name = typeof errObj.name === 'string' && errObj.name ? errObj.name : 'Error';
-    const message =
-      typeof errObj.message === 'string' && errObj.message
-        ? errObj.message
-        : String(err);
-    return `${name}: ${message}`;
-  }
-  return `Error: ${String(err)}`;
-}
-
-function stopMediaTracksInElement(elementId: string): void {
-  const container = document.getElementById(elementId);
-  if (!container) return;
-  const videos = container.querySelectorAll('video');
-  videos.forEach((video) => {
-    const stream = video.srcObject as MediaStream | null;
-    if (stream && typeof stream.getTracks === 'function') {
-      stream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {
-          // Ignore
-        }
-      });
-    }
-    video.srcObject = null;
-  });
-}
-
-async function releaseScanner(
-  scanner: Html5Qrcode | null,
-  elementId: string
-): Promise<void> {
-  if (scanner) {
-    try {
-      await scanner.stop().catch(() => {});
-    } catch {
-      // stop() throws synchronously if scanner is not running
-    }
-    try {
-      scanner.clear();
-    } catch {
-      // Ignore if DOM was already cleared
-    }
-  }
-  stopMediaTracksInElement(elementId);
-}
-
-async function listCamerasAfterPermission(): Promise<CameraOption[]> {
-  // While a stream is active, enumerateDevices returns all camera labels without opening a second stream
-  if (navigator.mediaDevices?.enumerateDevices) {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const videoInputs = devices
-      .filter((d) => d.kind === 'videoinput' && d.deviceId)
-      .map((d, index) => ({
-        id: d.deviceId,
-        label: d.label?.trim() || `Camera ${index}`,
-      }));
-    if (videoInputs.length > 0 && videoInputs.some((v) => !v.label.startsWith('Camera '))) {
-      return videoInputs;
-    }
-  }
-
-  // Fallback to Html5Qrcode.getCameras() once permission has been granted
-  const cams = await Html5Qrcode.getCameras();
-  return cams.map((c, index) => ({
-    id: c.id,
-    label: c.label?.trim() || `Camera ${index}`,
-  }));
-}
 
 export const ScannerView: React.FC<ScannerViewProps> = ({
   stocks,
@@ -123,19 +41,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onViewProduct,
   onAddNewWithCode,
 }) => {
-  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const decoderRef = useRef<ContinuousDecodeHandle | null>(null);
   const mountedRef = useRef(true);
+  const lastScanRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState('');
-  const [cameras, setCameras] = useState<CameraOption[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+  const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
     try {
       return localStorage.getItem(PREFERRED_CAMERA_STORAGE_KEY) || '';
     } catch {
       return '';
     }
   });
+  const [decoderEngine, setDecoderEngine] = useState<'native' | 'zxing' | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualInput, setManualInput] = useState('');
@@ -143,145 +65,156 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
 
+  const cleanupActiveStream = () => {
+    if (decoderRef.current) {
+      decoderRef.current.stop();
+      decoderRef.current = null;
+    }
+    if (streamRef.current) {
+      stopMediaStream(streamRef.current);
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      const instance = scannerRef.current;
-      scannerRef.current = null;
-      void releaseScanner(instance, 'reader');
+      cleanupActiveStream();
     };
   }, []);
 
-  const handleStopCamera = async () => {
-    const instance = scannerRef.current;
-    scannerRef.current = null;
-    await releaseScanner(instance, 'reader');
+  const handleStopCamera = () => {
+    cleanupActiveStream();
     if (mountedRef.current) {
       setCameraStatus('idle');
+      setDecoderEngine(null);
       setTorchSupported(false);
       setTorchOn(false);
     }
   };
 
-  const startWithTarget = async (cameraIdOverride?: string) => {
+  const startCameraStream = async (deviceIdOverride?: string) => {
     if (cameraStatus === 'starting') return;
 
     setCameraStatus('starting');
     setCameraError('');
+    setDecoderEngine(null);
     setTorchSupported(false);
     setTorchOn(false);
 
-    if (scannerRef.current) {
-      const prev = scannerRef.current;
-      scannerRef.current = null;
-      await releaseScanner(prev, 'reader');
-      // Give Android camera HAL a brief moment to release the previous lens
+    // Stop any previous stream tracks cleanly before opening a new stream
+    const hadActiveStream = Boolean(streamRef.current);
+    cleanupActiveStream();
+    if (hadActiveStream) {
       await new Promise((r) => setTimeout(r, 150));
-    } else {
-      stopMediaTracksInElement('reader');
     }
 
     if (!mountedRef.current) return;
 
-    const readerEl = document.getElementById('reader');
-    if (!readerEl) {
+    const videoEl = videoRef.current;
+    if (!videoEl) {
       setCameraStatus('error');
-      setCameraError('DOMError: <div id="reader"> container is not mounted.');
+      setCameraError('DOMError: <video> element is not mounted.');
       return;
     }
 
-    const targetCameraId = cameraIdOverride ?? selectedCameraId;
-    const cameraIdOrConfig: string | MediaTrackConstraints = targetCameraId
-      ? targetCameraId
-      : { facingMode: 'environment' };
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraStatus('error');
+      setCameraError('NotSupportedError: navigator.mediaDevices.getUserMedia is unavailable (requires HTTPS).');
+      return;
+    }
 
-    let html5QrCode: Html5Qrcode | null = null;
+    const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
 
     try {
-      html5QrCode = new Html5Qrcode('reader', {
-        formatsToSupport: SUPPORTED_FORMATS,
-        verbose: false,
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: targetDeviceId
+          ? { deviceId: { exact: targetDeviceId } }
+          : { facingMode: 'environment' },
+        audio: false,
       });
-      scannerRef.current = html5QrCode;
-
-      const config = {
-        fps: 10,
-        qrbox: { width: 250, height: 250 },
-      };
-
-      const onScanSuccess = (decodedText: string) => {
-        const clean = decodedText.trim();
-        if (!clean) return;
-        setScannedCode(clean);
-        setManualInput(clean);
-        if (typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate(80);
-        }
-      };
-
-      const onScanFailure = () => {
-        // Per-frame decode miss; no-op
-      };
-
-      await html5QrCode.start(
-        cameraIdOrConfig,
-        config,
-        onScanSuccess,
-        onScanFailure
-      );
 
       if (!mountedRef.current) {
-        await releaseScanner(html5QrCode, 'reader');
-        if (scannerRef.current === html5QrCode) {
-          scannerRef.current = null;
-        }
+        stopMediaStream(stream);
+        return;
+      }
+
+      streamRef.current = stream;
+      videoEl.srcObject = stream;
+      await videoEl.play();
+
+      if (!mountedRef.current) {
+        cleanupActiveStream();
         return;
       }
 
       setCameraStatus('active');
 
-      try {
-        const caps = html5QrCode.getRunningTrackCapabilities?.() as
-          | { torch?: boolean }
-          | undefined;
-        if (caps && caps.torch) {
-          setTorchSupported(true);
+      // Check torch capability on active video track
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        try {
+          const caps = videoTrack.getCapabilities?.() as { torch?: boolean } | undefined;
+          if (caps && caps.torch) {
+            setTorchSupported(true);
+          }
+        } catch {
+          // Torch optional
         }
-      } catch {
-        // Torch capability optional
       }
 
-      // Now that permission is granted, populate camera selector dropdown
+      // Populate Camera Selector Dropdown after permission is granted
       try {
-        const runningSettings = html5QrCode.getRunningTrackSettings?.() as
-          | { deviceId?: string }
-          | undefined;
-        const availableCameras = await listCamerasAfterPermission();
+        const availableCameras = await enumerateVideoCameras();
         if (mountedRef.current && availableCameras.length > 0) {
           setCameras(availableCameras);
-          const activeId =
-            targetCameraId ||
-            runningSettings?.deviceId ||
-            availableCameras[0].id;
-          if (activeId && availableCameras.some((c) => c.id === activeId)) {
-            setSelectedCameraId(activeId);
+          const runningDeviceId =
+            targetDeviceId || videoTrack?.getSettings?.()?.deviceId || availableCameras[0].deviceId;
+          if (
+            runningDeviceId &&
+            availableCameras.some((c) => c.deviceId === runningDeviceId)
+          ) {
+            setSelectedDeviceId(runningDeviceId);
           }
         }
       } catch {
-        // Camera selector enumeration optional if device restricts enumerateDevices
+        // Optional device enumeration
       }
+
+      // Start continuous barcode decoding (native BarcodeDetector -> @zxing/browser fallback)
+      const decodeHandle = await startContinuousVideoDecoder(videoEl, (code) => {
+        if (!mountedRef.current) return;
+        const now = Date.now();
+        if (lastScanRef.current.code === code && now - lastScanRef.current.time < 1200) {
+          return;
+        }
+        lastScanRef.current = { code, time: now };
+        setScannedCode(code);
+        setManualInput(code);
+        if (typeof navigator !== 'undefined' && navigator.vibrate) {
+          navigator.vibrate(80);
+        }
+      });
+
+      if (!mountedRef.current) {
+        decodeHandle.stop();
+        cleanupActiveStream();
+        return;
+      }
+
+      decoderRef.current = decodeHandle;
+      setDecoderEngine(decodeHandle.engine);
     } catch (err) {
-      console.error('Camera start failed:', err);
-      await releaseScanner(html5QrCode, 'reader');
-      if (scannerRef.current === html5QrCode) {
-        scannerRef.current = null;
-      }
+      console.error('Direct video camera start failed:', err);
+      cleanupActiveStream();
       if (!mountedRef.current) return;
 
-      // If a stale saved cameraId failed, clear it so next tap uses default facingMode
-      if (targetCameraId && !cameraIdOverride) {
-        setSelectedCameraId('');
+      if (targetDeviceId && deviceIdOverride === undefined) {
+        setSelectedDeviceId('');
         try {
           localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
         } catch {
@@ -290,59 +223,44 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       setCameraStatus('error');
-      setCameraError(formatExactError(err));
+      setCameraError(formatCameraError(err));
     }
   };
 
   const handleStartCamera = () => {
-    void startWithTarget();
+    void startCameraStream();
   };
 
   const handleCameraSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const newCameraId = e.target.value;
-    setSelectedCameraId(newCameraId);
+    const newDeviceId = e.target.value;
+    setSelectedDeviceId(newDeviceId);
     try {
-      if (newCameraId) {
-        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newCameraId);
+      if (newDeviceId) {
+        localStorage.setItem(PREFERRED_CAMERA_STORAGE_KEY, newDeviceId);
       } else {
         localStorage.removeItem(PREFERRED_CAMERA_STORAGE_KEY);
       }
     } catch {
-      // Ignore storage failures
+      // Ignore
     }
-    void startWithTarget(newCameraId);
+    void startCameraStream(newDeviceId);
   };
 
   const handleRefreshCameras = async () => {
-    const wasActive = cameraStatus === 'active';
-    if (wasActive) {
-      await handleStopCamera();
-      await new Promise((r) => setTimeout(r, 150));
-    }
     try {
-      const cams = await Html5Qrcode.getCameras();
-      const mapped = cams.map((c, index) => ({
-        id: c.id,
-        label: c.label?.trim() || `Camera ${index}`,
-      }));
-      setCameras(mapped);
-      if (mapped.length > 0) {
-        const nextId =
-          mapped.find((c) => c.id === selectedCameraId)?.id || mapped[0].id;
-        setSelectedCameraId(nextId);
-        void startWithTarget(nextId);
-      }
-    } catch (err) {
-      setCameraStatus('error');
-      setCameraError(formatExactError(err));
+      const availableCameras = await enumerateVideoCameras();
+      setCameras(availableCameras);
+    } catch {
+      // Ignore
     }
   };
 
   const handleToggleTorch = async () => {
-    if (!scannerRef.current || !torchSupported) return;
+    const videoTrack = streamRef.current?.getVideoTracks()?.[0];
+    if (!videoTrack || !torchSupported) return;
     try {
       const next = !torchOn;
-      await scannerRef.current.applyVideoConstraints({
+      await videoTrack.applyConstraints({
         advanced: [{ torch: next } as unknown as MediaTrackConstraintSet],
       });
       setTorchOn(next);
@@ -371,7 +289,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             Barcode &amp; QR Scanner
           </h2>
           <p className="text-sm text-zinc-400 mt-0.5">
-            Works 100% offline. Matches PartID (SKU), Serial, or Barcode.
+            {cameraStatus === 'active' && decoderEngine
+              ? `Live preview active (${decoderEngine === 'native' ? 'BarcodeDetector' : 'ZXing'}) · Matches PartID, Serial, or Barcode`
+              : 'Works 100% offline. Matches PartID (SKU), Serial, or Barcode.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -403,9 +323,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left: Camera Selector + Camera Box + Manual Input */}
+        {/* Left: Camera Selector + Direct HTML5 Video Box + Manual Input */}
         <div className="lg:col-span-7 space-y-4">
-          {/* Camera Selector Dropdown (shown after permission / cameras discovered) */}
           {cameras.length > 0 && (
             <div className="rounded-2xl bg-[#1E1E1E] border border-[#2E2E2E] p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -426,12 +345,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
               <select
                 id="scanner-camera-select"
-                value={selectedCameraId}
+                value={selectedDeviceId}
                 onChange={handleCameraSelectChange}
                 className="w-full min-h-[48px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white text-sm font-medium focus:outline-none focus:border-[#3B82F6]"
               >
                 {cameras.map((cam, idx) => (
-                  <option key={cam.id} value={cam.id}>
+                  <option key={cam.deviceId} value={cam.deviceId}>
                     {`Camera ${idx}: ${cam.label}`}
                   </option>
                 ))}
@@ -439,8 +358,26 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </div>
           )}
 
-          <div className="relative w-full min-h-[300px] rounded-2xl overflow-hidden bg-[#1E1E1E] border border-[#2E2E2E]">
-            <div id="reader" className="w-full min-h-[300px]" />
+          <div className="relative w-full h-[300px] rounded-xl overflow-hidden bg-black border border-[#2E2E2E]">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{
+                width: '100%',
+                height: '300px',
+                objectFit: 'cover',
+                backgroundColor: '#000',
+                borderRadius: '12px',
+              }}
+            />
+
+            {cameraStatus === 'active' && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="w-56 h-36 rounded-xl border-2 border-[#3B82F6]/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+              </div>
+            )}
 
             {cameraStatus === 'idle' && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center">
@@ -470,7 +407,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center">
                 <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
                 <p className="text-sm font-medium text-zinc-200">
-                  Starting camera...
+                  Starting camera stream...
                 </p>
               </div>
             )}
