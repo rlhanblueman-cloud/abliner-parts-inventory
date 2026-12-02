@@ -90,11 +90,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     setTorchSupported(false);
     setTorchOn(false);
 
-    const hadActiveStream = Boolean(streamRef.current);
+    // Stop any previous stream tracks synchronously so the user gesture is preserved
     cleanupActiveStream();
-    if (hadActiveStream) {
-      await new Promise((r) => setTimeout(r, 150));
-    }
 
     if (!mountedRef.current) return;
 
@@ -113,6 +110,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
     const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
 
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.autoplay = true;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: targetDeviceId
@@ -127,8 +128,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       }
 
       streamRef.current = stream;
+      videoEl.muted = true;
       videoEl.srcObject = stream;
-      await videoEl.play();
+
+      try {
+        await videoEl.play();
+      } catch (playErr) {
+        console.warn('Modal video play() autoplay warning (stream remains attached):', playErr);
+      }
 
       if (!mountedRef.current) {
         cleanupActiveStream();
@@ -300,6 +307,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             autoPlay
             playsInline
             muted
+            onClick={() => {
+              if (videoRef.current?.paused) {
+                videoRef.current.muted = true;
+                videoRef.current.play().catch(() => {});
+              }
+            }}
             style={{
               width: '100%',
               height: '300px',
@@ -317,17 +330,17 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
           {cameraStatus === 'idle' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#121212] text-zinc-300 p-5 text-center">
-              <Camera className="w-9 h-9 text-[#3B82F6]" />
+              <Camera className="w-10 h-10 text-[#3B82F6]" />
               <p className="text-xs text-zinc-400 max-w-xs">
-                Tap Start Camera to activate the barcode &amp; QR scanner.
+                Tap below to activate the barcode &amp; QR camera scanner.
               </p>
               <button
                 type="button"
                 onClick={handleStartCamera}
-                className="min-h-[48px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-sm font-bold text-white inline-flex items-center gap-2 transition-colors"
+                className="min-h-[56px] px-7 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-base font-bold text-white inline-flex items-center justify-center gap-2.5 shadow-lg shadow-blue-500/25 transition-all"
               >
-                <Camera className="w-4 h-4" />
-                Start Camera
+                <Camera className="w-5 h-5" />
+                Tap to Start Camera
               </button>
             </div>
           )}
@@ -350,10 +363,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               <button
                 type="button"
                 onClick={handleStartCamera}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-sm font-bold text-white inline-flex items-center gap-2 transition-colors"
+                className="min-h-[52px] px-6 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-base font-bold text-white inline-flex items-center justify-center gap-2 shadow-lg shadow-blue-500/25 transition-all"
               >
                 <RefreshCw className="w-4 h-4" />
-                Start Camera
+                Tap to Start Camera
               </button>
             </div>
           )}

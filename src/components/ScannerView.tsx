@@ -106,12 +106,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setTorchSupported(false);
     setTorchOn(false);
 
-    // Stop any previous stream tracks cleanly before opening a new stream
-    const hadActiveStream = Boolean(streamRef.current);
+    // Stop any previous stream tracks synchronously so the user gesture is preserved
     cleanupActiveStream();
-    if (hadActiveStream) {
-      await new Promise((r) => setTimeout(r, 150));
-    }
 
     if (!mountedRef.current) return;
 
@@ -130,6 +126,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
     const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
 
+    // Ensure muted/autoplay/playsInline properties are set synchronously on the DOM element
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.autoplay = true;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: targetDeviceId
@@ -144,8 +145,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       streamRef.current = stream;
+      videoEl.muted = true;
       videoEl.srcObject = stream;
-      await videoEl.play();
+
+      try {
+        await videoEl.play();
+      } catch (playErr) {
+        console.warn('Video play() autoplay warning (stream remains attached):', playErr);
+      }
 
       if (!mountedRef.current) {
         cleanupActiveStream();
@@ -364,6 +371,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               autoPlay
               playsInline
               muted
+              onClick={() => {
+                if (videoRef.current?.paused) {
+                  videoRef.current.muted = true;
+                  videoRef.current.play().catch(() => {});
+                }
+              }}
               style={{
                 width: '100%',
                 height: '300px',
@@ -389,16 +402,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     Camera Ready
                   </p>
                   <p className="text-xs text-zinc-400 max-w-xs">
-                    Tap Start Camera to scan EAN-13, EAN-8, UPC, CODE-128, CODE-39, or QR codes.
+                    Tap below to scan EAN-13, EAN-8, UPC, CODE-128, CODE-39, or QR codes.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleStartCamera}
-                  className="min-h-[52px] px-6 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
+                  className="min-h-[56px] px-7 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-lg shadow-blue-500/25 transition-all"
                 >
                   <Camera className="w-5 h-5" />
-                  Start Camera
+                  Tap to Start Camera
                 </button>
               </div>
             )}
@@ -423,10 +436,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 <button
                   type="button"
                   onClick={handleStartCamera}
-                  className="min-h-[50px] px-5 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
+                  className="min-h-[54px] px-6 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2 shadow-lg shadow-blue-500/25 transition-all"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  Start Camera
+                  Tap to Start Camera
                 </button>
               </div>
             )}
@@ -472,7 +485,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
               <h3 className="font-display text-lg font-bold text-white">Ready to Scan</h3>
               <p className="text-sm text-zinc-400">
-                Tap Start Camera to scan any barcode or QR label, or enter a PartID / Serial manually to jump directly to Stock IN or Stock OUT.
+                Tap "Tap to Start Camera" to scan any barcode or QR label, or enter a PartID / Serial manually to jump directly to Stock IN or Stock OUT.
               </p>
               <div className="pt-2 text-xs text-zinc-500">
                 Formats: EAN-13 · EAN-8 · UPC-A · UPC-E · CODE-128 · CODE-39 · QR
