@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowDownLeft,
+  ArrowLeft,
   ArrowUpRight,
   Camera,
   CameraOff,
@@ -25,7 +27,13 @@ import {
   startCanvasVideoScanner,
   stopMediaStream,
 } from '../utils/barcodeScanner';
-import { findProductByCode, formatQty } from '../utils/formatters';
+import {
+  findProductByCode,
+  formatQty,
+  getTodayMMDDYYYY,
+  roundQty,
+} from '../utils/formatters';
+import { getRecentBusUnits, saveRecentBusUnit } from '../utils/recentBusUnits';
 import {
   playNotFoundErrorTone,
   playSuccessBeep,
@@ -36,6 +44,18 @@ interface ScannerViewProps {
   stocks: StockItem[];
   onGoStockIn: (partId: string) => void;
   onGoStockOut: (partId: string) => void;
+  onQuickStockIn: (params: {
+    partId: string;
+    quantity: number;
+    date: string;
+    notes: string;
+  }) => Promise<void>;
+  onQuickStockOut: (params: {
+    partId: string;
+    quantity: number;
+    date: string;
+    notes: string;
+  }) => Promise<void>;
   onViewProduct: (item: StockItem) => void;
   onAddNewWithCode: (code: string) => void;
 }
@@ -46,6 +66,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   stocks,
   onGoStockIn,
   onGoStockOut,
+  onQuickStockIn,
+  onQuickStockOut,
   onViewProduct,
   onAddNewWithCode,
 }) => {
@@ -56,6 +78,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const mountedRef = useRef(true);
   const lastScanRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
   const flashTimerRef = useRef<number | null>(null);
+  const modalNotesRef = useRef<HTMLInputElement | null>(null);
   const stocksRef = useRef(stocks);
   stocksRef.current = stocks;
 
@@ -83,6 +106,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [scannedCode, setScannedCode] = useState<string | null>(null);
   const [scanFlash, setScanFlash] = useState<'success' | 'error' | null>(null);
   const [showActionModal, setShowActionModal] = useState(false);
+
+  // Quick Stock IN / Stock OUT state inside the centered scan modal
+  const [modalMode, setModalMode] = useState<'choose' | 'in' | 'out' | 'done'>('choose');
+  const [modalQty, setModalQty] = useState('1');
+  const [modalNotes, setModalNotes] = useState('');
+  const [modalNoteError, setModalNoteError] = useState(false);
+  const [modalError, setModalError] = useState('');
+  const [modalSuccessText, setModalSuccessText] = useState('');
+  const [isModalSubmitting, setIsModalSubmitting] = useState(false);
+  const [recentUnits, setRecentUnits] = useState<string[]>(() => getRecentBusUnits());
 
   const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
 
@@ -172,6 +205,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (matched) {
       playSuccessBeep();
       setScanFlash('success');
+      setModalMode('choose');
+      setModalQty('1');
+      setModalNotes('');
+      setModalNoteError(false);
+      setModalError('');
+      setModalSuccessText('');
+      setRecentUnits(getRecentBusUnits());
       setShowActionModal(true);
       flashTimerRef.current = window.setTimeout(() => {
         if (mountedRef.current) {
@@ -396,15 +436,96 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setManualInput('');
     setScanFlash(null);
     setShowActionModal(false);
+    setModalMode('choose');
   };
 
   const handleScanAnother = () => {
     unlockScannerAudio();
     setShowActionModal(false);
+    setModalMode('choose');
     setScannedCode(null);
     setManualInput('');
     setScanFlash(null);
     void startCameraStream();
+  };
+
+  const openQuickModalMode = (nextMode: 'in' | 'out') => {
+    setModalMode(nextMode);
+    setModalError('');
+    setModalNoteError(false);
+    setModalNotes('');
+    setRecentUnits(getRecentBusUnits());
+    if (nextMode === 'out' && matchedItem) {
+      setModalQty(
+        matchedItem.currentStocks >= 1
+          ? '1'
+          : matchedItem.currentStocks > 0
+          ? String(matchedItem.currentStocks)
+          : ''
+      );
+    } else {
+      setModalQty('1');
+    }
+  };
+
+  const handleQuickModalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!matchedItem || (modalMode !== 'in' && modalMode !== 'out')) return;
+
+    setModalError('');
+    setModalNoteError(false);
+
+    const qty = roundQty(Number(modalQty));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setModalError('Please enter a valid quantity greater than 0.');
+      return;
+    }
+
+    if (modalMode === 'out' && qty > matchedItem.currentStocks) {
+      setModalError(
+        `Insufficient stock! Available: ${formatQty(matchedItem.currentStocks)} ${matchedItem.unit}.`
+      );
+      return;
+    }
+
+    const cleanedNotes = modalNotes.trim();
+    if (modalMode === 'out' && !cleanedNotes) {
+      setModalNoteError(true);
+      setModalError('Please enter or tap the Bus Unit / Note (e.g., Bus L2021) before confirming.');
+      modalNotesRef.current?.focus();
+      return;
+    }
+
+    setIsModalSubmitting(true);
+    try {
+      if (modalMode === 'in') {
+        await onQuickStockIn({
+          partId: matchedItem.partId,
+          quantity: qty,
+          date: getTodayMMDDYYYY(),
+          notes: cleanedNotes,
+        });
+        setModalSuccessText(
+          `Stock IN recorded: +${formatQty(qty)} ${matchedItem.unit} (${matchedItem.parts}).`
+        );
+      } else {
+        await onQuickStockOut({
+          partId: matchedItem.partId,
+          quantity: qty,
+          date: getTodayMMDDYYYY(),
+          notes: cleanedNotes,
+        });
+        setRecentUnits(saveRecentBusUnit(cleanedNotes));
+        setModalSuccessText(
+          `Stock OUT recorded: -${formatQty(qty)} ${matchedItem.unit} for "${cleanedNotes}".`
+        );
+      }
+      setModalMode('done');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Transaction failed.');
+    } finally {
+      setIsModalSubmitting(false);
+    }
   };
 
   return (
@@ -883,14 +1004,46 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           aria-modal="true"
           aria-label="Scanned Part Actions"
         >
-          <div className="w-full max-w-md rounded-2xl bg-[#1E1E1E] border-2 border-[#22c55e] p-5 shadow-2xl space-y-5">
+          <div
+            className={`w-full max-w-md rounded-2xl bg-[#1E1E1E] border-2 p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto ${
+              modalMode === 'out'
+                ? 'border-[#EF4444]'
+                : 'border-[#22c55e]'
+            }`}
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1.5 min-w-0">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#22c55e] text-black text-xs font-extrabold tracking-wide">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  SCANNED! · {scannedCode}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {(modalMode === 'in' || modalMode === 'out') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModalMode('choose');
+                        setModalError('');
+                        setModalNoteError(false);
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-zinc-200 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Back
+                    </button>
+                  )}
+                  <div
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-extrabold tracking-wide ${
+                      modalMode === 'out'
+                        ? 'bg-[#EF4444] text-white'
+                        : 'bg-[#22c55e] text-black'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {modalMode === 'out'
+                      ? 'QUICK STOCK OUT'
+                      : modalMode === 'in'
+                      ? 'QUICK STOCK IN'
+                      : `SCANNED! · ${scannedCode}`}
+                  </div>
                 </div>
-                <h3 className="font-display text-2xl font-bold text-white leading-tight break-words">
+                <h3 className="font-display text-xl sm:text-2xl font-bold text-white leading-tight break-words">
                   {matchedItem.parts}
                 </h3>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
@@ -905,7 +1058,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setShowActionModal(false)}
+                onClick={() => {
+                  setShowActionModal(false);
+                  setModalMode('choose');
+                }}
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#262626] text-zinc-300 hover:text-white shrink-0"
                 aria-label="Close popup"
               >
@@ -913,11 +1069,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </button>
             </div>
 
-            <div className="rounded-xl bg-[#121212] border border-[#2E2E2E] p-4 flex items-center justify-between gap-4">
+            <div className="rounded-xl bg-[#121212] border border-[#2E2E2E] p-3.5 flex items-center justify-between gap-4">
               <div>
                 <div className="text-xs font-medium text-zinc-400">Current Stock</div>
                 <div
-                  className={`font-mono tabular-nums text-3xl font-extrabold mt-0.5 ${
+                  className={`font-mono tabular-nums text-2xl sm:text-3xl font-extrabold mt-0.5 ${
                     matchedItem.currentStocks <= matchedItem.minStockAlert
                       ? 'text-[#F97316]'
                       : 'text-[#22c55e]'
@@ -935,52 +1091,247 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowActionModal(false);
-                  onGoStockIn(matchedItem.partId);
-                }}
-                className="min-h-[60px] px-4 rounded-xl bg-[#22C55E] hover:bg-green-500 active:scale-[0.98] text-black font-display font-extrabold text-lg inline-flex items-center justify-center gap-2 transition-all shadow-lg shadow-green-500/20"
-              >
-                <ArrowDownLeft className="w-6 h-6" />
-                Stock IN
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowActionModal(false);
-                  onGoStockOut(matchedItem.partId);
-                }}
-                className="min-h-[60px] px-4 rounded-xl bg-[#EF4444] hover:bg-red-500 active:scale-[0.98] text-white font-display font-extrabold text-lg inline-flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-500/20"
-              >
-                <ArrowUpRight className="w-6 h-6" />
-                Stock OUT
-              </button>
-            </div>
+            {modalMode === 'choose' && (
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => openQuickModalMode('in')}
+                    className="min-h-[60px] px-4 rounded-xl bg-[#22C55E] hover:bg-green-500 active:scale-[0.98] text-black font-display font-extrabold text-lg inline-flex items-center justify-center gap-2 transition-all shadow-lg shadow-green-500/20"
+                  >
+                    <ArrowDownLeft className="w-6 h-6" />
+                    Stock IN
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openQuickModalMode('out')}
+                    className="min-h-[60px] px-4 rounded-xl bg-[#EF4444] hover:bg-red-500 active:scale-[0.98] text-white font-display font-extrabold text-lg inline-flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-500/20"
+                  >
+                    <ArrowUpRight className="w-6 h-6" />
+                    Stock OUT
+                  </button>
+                </div>
 
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowActionModal(false);
-                  onViewProduct(matchedItem);
-                }}
-                className="min-h-[48px] px-3 rounded-xl bg-[#262626] hover:bg-[#303030] text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
-              >
-                <Eye className="w-4 h-4" />
-                Details
-              </button>
-              <button
-                type="button"
-                onClick={handleScanAnother}
-                className="min-h-[48px] px-3 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
-              >
-                <RefreshCw className="w-4 h-4" />
-                Scan Next
-              </button>
-            </div>
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowActionModal(false);
+                      onViewProduct(matchedItem);
+                    }}
+                    className="min-h-[48px] px-3 rounded-xl bg-[#262626] hover:bg-[#303030] text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Eye className="w-4 h-4" />
+                    Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleScanAnother}
+                    className="min-h-[48px] px-3 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Scan Next
+                  </button>
+                </div>
+              </>
+            )}
+
+            {(modalMode === 'in' || modalMode === 'out') && (
+              <form onSubmit={handleQuickModalSubmit} className="space-y-4">
+                {modalError && (
+                  <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/50 text-[#EF4444] text-xs font-semibold flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
+
+                {/* Quantity + Presets */}
+                <div className="space-y-2">
+                  <label htmlFor="modal-quick-qty" className="block text-xs font-medium text-zinc-400">
+                    Quantity {modalMode === 'in' ? 'Received' : 'Released'} ({matchedItem.unit}) *
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="modal-quick-qty"
+                      type="number"
+                      step="any"
+                      min="0.0001"
+                      inputMode="decimal"
+                      required
+                      value={modalQty}
+                      onChange={(e) => {
+                        setModalQty(e.target.value);
+                        setModalError('');
+                      }}
+                      placeholder="0"
+                      className="flex-1 min-h-[50px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] font-mono tabular-nums text-xl font-bold text-white focus:outline-none focus:border-[#3B82F6]"
+                    />
+                    <div className="grid grid-cols-3 gap-1.5 shrink-0">
+                      {(modalMode === 'in' ? [1, 5, 10] : [0.5, 1, 2]).map((inc) => (
+                        <button
+                          key={inc}
+                          type="button"
+                          onClick={() => {
+                            const next = roundQty((Number(modalQty) || 0) + inc);
+                            setModalQty(String(next));
+                            setModalError('');
+                          }}
+                          className="min-h-[50px] px-2.5 rounded-xl bg-[#262626] hover:bg-[#303030] border border-[#2E2E2E] font-mono text-xs font-bold text-white"
+                        >
+                          +{inc}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Note / Used For (Required on OUT, Optional on IN) */}
+                <div className="space-y-2">
+                  <label
+                    htmlFor="modal-quick-notes"
+                    className={`block text-xs font-medium ${
+                      modalNoteError ? 'text-[#EF4444] font-semibold' : 'text-zinc-400'
+                    }`}
+                  >
+                    {modalMode === 'out'
+                      ? 'Note / Used For (Required) *'
+                      : 'Notes (Optional — Supplier / DR #)'}
+                  </label>
+
+                  {modalMode === 'out' && recentUnits.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-zinc-400">
+                        1-Tap Recent Bus Units:
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {recentUnits.map((unit) => {
+                          const isSelected =
+                            modalNotes.trim().toLowerCase() === unit.toLowerCase();
+                          return (
+                            <button
+                              key={unit}
+                              type="button"
+                              onClick={() => {
+                                setModalNotes(unit);
+                                setModalNoteError(false);
+                                if (modalError.includes('Bus Unit / Note')) {
+                                  setModalError('');
+                                }
+                              }}
+                              className={`min-h-[38px] px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                                isSelected
+                                  ? 'bg-[#EF4444]/20 border-[#EF4444] text-white'
+                                  : 'bg-[#262626] hover:bg-[#303030] border-[#2E2E2E] text-zinc-200'
+                              }`}
+                            >
+                              {unit}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <input
+                    ref={modalNotesRef}
+                    id="modal-quick-notes"
+                    type="text"
+                    value={modalNotes}
+                    onChange={(e) => {
+                      setModalNotes(e.target.value);
+                      if (modalNoteError) {
+                        setModalNoteError(false);
+                      }
+                      if (modalError.includes('Bus Unit / Note')) {
+                        setModalError('');
+                      }
+                    }}
+                    placeholder={
+                      modalMode === 'out'
+                        ? 'e.g. Bus L2021, Bus 79088, Shop Use'
+                        : 'e.g. Supplier / DR Number (optional)'
+                    }
+                    aria-invalid={modalNoteError}
+                    className={`w-full min-h-[48px] px-3.5 rounded-xl bg-[#121212] border text-white placeholder:text-zinc-500 text-sm focus:outline-none transition-colors ${
+                      modalNoteError
+                        ? 'border-2 border-[#EF4444] bg-red-500/10 ring-2 ring-[#EF4444]/25 focus:border-[#EF4444]'
+                        : 'border-[#2E2E2E] focus:border-[#3B82F6]'
+                    }`}
+                  />
+
+                  {modalNoteError && modalMode === 'out' && (
+                    <p className="text-xs font-semibold text-[#EF4444]">
+                      Please enter or tap the Bus Unit / Note (e.g., Bus L2021) before confirming.
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isModalSubmitting}
+                  className={`w-full min-h-[56px] px-4 rounded-xl font-display font-extrabold text-base inline-flex items-center justify-center gap-2 transition-all disabled:opacity-40 ${
+                    modalMode === 'in'
+                      ? 'bg-[#22C55E] hover:bg-green-500 text-black'
+                      : 'bg-[#EF4444] hover:bg-red-500 text-white'
+                  }`}
+                >
+                  {modalMode === 'in' ? (
+                    <ArrowDownLeft className="w-5 h-5" />
+                  ) : (
+                    <ArrowUpRight className="w-5 h-5" />
+                  )}
+                  {isModalSubmitting
+                    ? 'Recording...'
+                    : modalMode === 'in'
+                    ? 'Confirm Stock IN'
+                    : 'Confirm Stock OUT'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowActionModal(false);
+                    if (modalMode === 'in') {
+                      onGoStockIn(matchedItem.partId);
+                    } else {
+                      onGoStockOut(matchedItem.partId);
+                    }
+                  }}
+                  className="w-full py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 underline text-center"
+                >
+                  Need a custom date? Open Full {modalMode === 'in' ? 'Stock IN' : 'Stock OUT'} screen
+                </button>
+              </form>
+            )}
+
+            {modalMode === 'done' && (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/40 text-[#22C55E] text-sm font-semibold flex items-start gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+                  <span>{modalSuccessText}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowActionModal(false);
+                      setModalMode('choose');
+                    }}
+                    className="min-h-[50px] px-3 rounded-xl bg-[#262626] hover:bg-[#303030] text-zinc-200 text-sm font-semibold transition-colors"
+                  >
+                    Done
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleScanAnother}
+                    className="min-h-[50px] px-3 rounded-xl bg-[#3B82F6] hover:bg-blue-600 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Scan Next Part
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

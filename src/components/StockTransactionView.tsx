@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
@@ -16,6 +16,7 @@ import {
   mmddyyyyToIsoInput,
   roundQty,
 } from '../utils/formatters';
+import { getRecentBusUnits, saveRecentBusUnit } from '../utils/recentBusUnits';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 
 interface StockTransactionViewProps {
@@ -41,11 +42,15 @@ export const StockTransactionView: React.FC<StockTransactionViewProps> = ({
   const isStockIn = mode === 'IN';
   const quickIncrements = isStockIn ? [1, 5, 10] : [0.5, 1, 2, 5];
 
+  const notesInputRef = useRef<HTMLInputElement | null>(null);
+
   const [partSearch, setPartSearch] = useState('');
   const [selectedPartId, setSelectedPartId] = useState('');
   const [quantity, setQuantity] = useState('');
   const [dateStr, setDateStr] = useState(getTodayMMDDYYYY());
   const [notes, setNotes] = useState('');
+  const [recentUnits, setRecentUnits] = useState<string[]>(() => getRecentBusUnits());
+  const [noteError, setNoteError] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -56,6 +61,7 @@ export const StockTransactionView: React.FC<StockTransactionViewProps> = ({
       setSelectedPartId(preselectedPartId);
       setErrorMsg('');
       setSuccessMsg('');
+      setNoteError(false);
       onClearPreselectedPart?.();
     }
   }, [preselectedPartId, onClearPreselectedPart]);
@@ -66,6 +72,8 @@ export const StockTransactionView: React.FC<StockTransactionViewProps> = ({
     setSuccessMsg('');
     setQuantity('');
     setNotes('');
+    setNoteError(false);
+    setRecentUnits(getRecentBusUnits());
     setDateStr(getTodayMMDDYYYY());
   }, [mode]);
 
@@ -137,19 +145,31 @@ export const StockTransactionView: React.FC<StockTransactionViewProps> = ({
       return;
     }
 
+    const cleanedNotes = notes.trim();
+    if (!isStockIn && !cleanedNotes) {
+      setNoteError(true);
+      setErrorMsg('Please enter or tap the Bus Unit / Note (e.g., Bus L2021) before confirming.');
+      notesInputRef.current?.focus();
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       await onSubmitTransaction({
         partId: selectedPart.partId,
         quantity: qty,
         date: dateStr.trim() || getTodayMMDDYYYY(),
-        notes: notes.trim(),
+        notes: cleanedNotes,
       });
+      if (!isStockIn && cleanedNotes) {
+        setRecentUnits(saveRecentBusUnit(cleanedNotes));
+      }
       setSuccessMsg(
         `${isStockIn ? 'Stock IN' : 'Stock OUT'} recorded: ${formatQty(qty)} ${selectedPart.unit} of ${selectedPart.parts}.`
       );
       setQuantity('');
       setNotes('');
+      setNoteError(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Transaction failed.');
     } finally {
@@ -350,23 +370,85 @@ export const StockTransactionView: React.FC<StockTransactionViewProps> = ({
           </div>
         </div>
 
-        {/* Notes */}
-        <div>
-          <label htmlFor="tx-notes" className="block text-xs font-medium text-zinc-400 mb-1.5">
-            4. {isStockIn ? 'Notes (Supplier, DR Number, Initial Stock)' : 'Notes (Bus/Unit #, Mechanic, Destination)'}
+        {/* Notes / Used For */}
+        <div className="space-y-2">
+          <label
+            htmlFor="tx-notes"
+            className={`block text-xs font-medium ${
+              noteError ? 'text-[#EF4444] font-semibold' : 'text-zinc-400'
+            }`}
+          >
+            4.{' '}
+            {isStockIn
+              ? 'Notes (Optional — Supplier, DR Number, Initial Stock)'
+              : 'Note / Used For (Required) *'}
           </label>
+
+          {!isStockIn && recentUnits.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-zinc-400">
+                1-Tap Recent Bus Units:
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {recentUnits.map((unit) => {
+                  const isSelected = notes.trim().toLowerCase() === unit.toLowerCase();
+                  return (
+                    <button
+                      key={unit}
+                      type="button"
+                      onClick={() => {
+                        setNotes(unit);
+                        setNoteError(false);
+                        if (errorMsg.includes('Bus Unit / Note')) {
+                          setErrorMsg('');
+                        }
+                      }}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        isSelected
+                          ? 'bg-[#EF4444]/20 border-[#EF4444] text-white'
+                          : 'bg-[#262626] hover:bg-[#303030] border-[#2E2E2E] text-zinc-200'
+                      }`}
+                    >
+                      {unit}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <input
+            ref={notesInputRef}
             id="tx-notes"
             type="text"
             value={notes}
-            onChange={(e) => setNotes(e.target.value)}
+            onChange={(e) => {
+              setNotes(e.target.value);
+              if (noteError) {
+                setNoteError(false);
+              }
+              if (errorMsg.includes('Bus Unit / Note')) {
+                setErrorMsg('');
+              }
+            }}
             placeholder={
               isStockIn
                 ? 'e.g. Initial Stock, Supplier ABC / DR# 4412'
-                : 'e.g. Bus 79088, Unit 5088, Mechanic Juan'
+                : 'e.g. Bus L2021, Bus 79088, Shop Use'
             }
-            className="w-full min-h-[48px] px-3.5 rounded-xl bg-[#121212] border border-[#2E2E2E] text-white placeholder:text-zinc-500 text-sm focus:outline-none focus:border-[#3B82F6]"
+            aria-invalid={noteError}
+            className={`w-full min-h-[48px] px-3.5 rounded-xl bg-[#121212] border text-white placeholder:text-zinc-500 text-sm focus:outline-none transition-colors ${
+              noteError
+                ? 'border-2 border-[#EF4444] bg-red-500/10 ring-2 ring-[#EF4444]/25 focus:border-[#EF4444]'
+                : 'border-[#2E2E2E] focus:border-[#3B82F6]'
+            }`}
           />
+
+          {noteError && !isStockIn && (
+            <p className="text-xs font-semibold text-[#EF4444]">
+              Please enter or tap the Bus Unit / Note (e.g., Bus L2021) before confirming.
+            </p>
+          )}
         </div>
 
         {/* Submit CTA */}

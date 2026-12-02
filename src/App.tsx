@@ -440,6 +440,8 @@ export default function App() {
                 stocks={stocks}
                 onGoStockIn={goStockIn}
                 onGoStockOut={goStockOut}
+                onQuickStockIn={handleStockInSubmit}
+                onQuickStockOut={handleStockOutSubmit}
                 onViewProduct={(item) => {
                   setInitialViewProduct(item);
                   setLowStockOnly(false);
