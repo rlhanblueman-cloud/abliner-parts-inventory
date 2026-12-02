@@ -60,10 +60,25 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [decoderEngine, setDecoderEngine] = useState<'native' | 'zxing' | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [activeCameraLabel, setActiveCameraLabel] = useState<string>('');
   const [manualInput, setManualInput] = useState('');
   const [scannedCode, setScannedCode] = useState<string | null>(null);
 
   const matchedItem = scannedCode ? findProductByCode(stocks, scannedCode) : undefined;
+
+  const syncVideoDimensions = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    const width = el.videoWidth || 0;
+    const height = el.videoHeight || 0;
+    setVideoDimensions((prev) =>
+      prev.width === width && prev.height === height ? prev : { width, height }
+    );
+  };
 
   const cleanupActiveStream = () => {
     if (decoderRef.current) {
@@ -87,6 +102,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (cameraStatus !== 'active') return;
+    syncVideoDimensions();
+    const timer = window.setInterval(syncVideoDimensions, 400);
+    return () => window.clearInterval(timer);
+  }, [cameraStatus]);
+
   const handleStopCamera = () => {
     cleanupActiveStream();
     if (mountedRef.current) {
@@ -94,6 +116,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setDecoderEngine(null);
       setTorchSupported(false);
       setTorchOn(false);
+      setVideoDimensions({ width: 0, height: 0 });
+      setActiveCameraLabel('');
     }
   };
 
@@ -160,10 +184,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       setCameraStatus('active');
+      syncVideoDimensions();
 
-      // Check torch capability on active video track
+      // Check torch capability and label on active video track
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
+        if (videoTrack.label) {
+          setActiveCameraLabel(videoTrack.label);
+        }
         try {
           const caps = videoTrack.getCapabilities?.() as { torch?: boolean } | undefined;
           if (caps && caps.torch) {
@@ -181,11 +209,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           setCameras(availableCameras);
           const runningDeviceId =
             targetDeviceId || videoTrack?.getSettings?.()?.deviceId || availableCameras[0].deviceId;
-          if (
-            runningDeviceId &&
-            availableCameras.some((c) => c.deviceId === runningDeviceId)
-          ) {
-            setSelectedDeviceId(runningDeviceId);
+          const matchedCamera = availableCameras.find((c) => c.deviceId === runningDeviceId);
+          if (matchedCamera) {
+            setSelectedDeviceId(matchedCamera.deviceId);
+            setActiveCameraLabel((prev) => prev || matchedCamera.label);
           }
         }
       } catch {
@@ -365,84 +392,126 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </div>
           )}
 
-          <div className="relative w-full h-[300px] rounded-xl overflow-hidden bg-black border border-[#2E2E2E]">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              onClick={() => {
-                if (videoRef.current?.paused) {
-                  videoRef.current.muted = true;
-                  videoRef.current.play().catch(() => {});
-                }
-              }}
-              style={{
-                width: '100%',
-                height: '300px',
-                objectFit: 'cover',
-                backgroundColor: '#000',
-                borderRadius: '12px',
-              }}
-            />
+          <div>
+            <div
+              className="relative w-full h-[320px] rounded-xl overflow-hidden border border-[#2E2E2E]"
+              style={{ backgroundColor: 'transparent' }}
+            >
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                onLoadedMetadata={syncVideoDimensions}
+                onPlaying={syncVideoDimensions}
+                onResize={syncVideoDimensions}
+                onClick={() => {
+                  if (videoRef.current?.paused) {
+                    videoRef.current.muted = true;
+                    videoRef.current.play().catch(() => {});
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  height: '320px',
+                  objectFit: 'cover',
+                  display: 'block',
+                  opacity: 1,
+                  visibility: 'visible',
+                  position: 'relative',
+                  zIndex: 1,
+                  borderRadius: '12px',
+                }}
+              />
 
-            {cameraStatus === 'active' && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="w-56 h-36 rounded-xl border-2 border-[#3B82F6]/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
-              </div>
-            )}
-
-            {cameraStatus === 'idle' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center">
-                <div className="w-14 h-14 rounded-2xl bg-[#121212] border border-[#2E2E2E] flex items-center justify-center">
-                  <Camera className="w-7 h-7 text-[#3B82F6]" />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-base font-display font-bold text-white">
-                    Camera Ready
-                  </p>
-                  <p className="text-xs text-zinc-400 max-w-xs">
-                    Tap below to scan EAN-13, EAN-8, UPC, CODE-128, CODE-39, or QR codes.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleStartCamera}
-                  className="min-h-[56px] px-7 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-lg shadow-blue-500/25 transition-all"
+              {cameraStatus === 'active' && (
+                <div
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                  style={{
+                    backgroundColor: 'transparent',
+                    pointerEvents: 'none',
+                    zIndex: 2,
+                  }}
                 >
-                  <Camera className="w-5 h-5" />
-                  Tap to Start Camera
-                </button>
-              </div>
-            )}
+                  <div
+                    className="w-56 h-36 rounded-xl border-2 border-[#3B82F6]"
+                    style={{ backgroundColor: 'transparent' }}
+                  />
+                </div>
+              )}
 
-            {cameraStatus === 'starting' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center">
-                <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
-                <p className="text-sm font-medium text-zinc-200">
-                  Starting camera stream...
-                </p>
-              </div>
-            )}
+              {cameraStatus === 'idle' && (
+                <div
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center"
+                  style={{ zIndex: 3 }}
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-[#121212] border border-[#2E2E2E] flex items-center justify-center">
+                    <Camera className="w-7 h-7 text-[#3B82F6]" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-base font-display font-bold text-white">
+                      Camera Ready
+                    </p>
+                    <p className="text-xs text-zinc-400 max-w-xs">
+                      Tap below to scan EAN-13, EAN-8, UPC, CODE-128, CODE-39, or QR codes.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleStartCamera}
+                    className="min-h-[56px] px-7 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-lg shadow-blue-500/25 transition-all"
+                  >
+                    <Camera className="w-5 h-5" />
+                    Tap to Start Camera
+                  </button>
+                </div>
+              )}
 
-            {cameraStatus === 'error' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center">
-                <Camera className="w-10 h-10 text-red-500" />
-                <div className="max-w-md rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3">
-                  <p className="text-sm font-mono font-semibold text-red-500 break-words">
-                    {cameraError}
+              {cameraStatus === 'starting' && (
+                <div
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1E1E1E]/95 p-6 text-center"
+                  style={{ zIndex: 3 }}
+                >
+                  <Camera className="w-10 h-10 text-[#3B82F6] animate-pulse" />
+                  <p className="text-sm font-medium text-zinc-200">
+                    Starting camera stream...
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleStartCamera}
-                  className="min-h-[54px] px-6 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2 shadow-lg shadow-blue-500/25 transition-all"
+              )}
+
+              {cameraStatus === 'error' && (
+                <div
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1E1E1E] p-6 text-center"
+                  style={{ zIndex: 3 }}
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  Tap to Start Camera
-                </button>
-              </div>
-            )}
+                  <Camera className="w-10 h-10 text-red-500" />
+                  <div className="max-w-md rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3">
+                    <p className="text-sm font-mono font-semibold text-red-500 break-words">
+                      {cameraError}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleStartCamera}
+                    className="min-h-[54px] px-6 rounded-2xl bg-[#3B82F6] hover:bg-blue-600 active:scale-[0.98] text-white text-base font-bold inline-flex items-center justify-center gap-2 shadow-lg shadow-blue-500/25 transition-all"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Tap to Start Camera
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-2 px-1 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-zinc-400">
+              <span>
+                Video: {videoDimensions.width} x {videoDimensions.height}
+              </span>
+              <span className="truncate max-w-full">
+                Camera:{' '}
+                {activeCameraLabel ||
+                  (cameraStatus === 'active' ? 'Default Camera' : 'Idle')}
+              </span>
+            </div>
           </div>
 
           <form
