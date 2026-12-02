@@ -1,5 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Flashlight, Keyboard, RefreshCw, SwitchCamera, X } from 'lucide-react';
+import {
+  Camera,
+  CheckCircle2,
+  Flashlight,
+  Keyboard,
+  RefreshCw,
+  SwitchCamera,
+  X,
+} from 'lucide-react';
 import {
   CameraDeviceOption,
   ContinuousDecodeHandle,
@@ -8,6 +16,7 @@ import {
   startCanvasVideoScanner,
   stopMediaStream,
 } from '../utils/barcodeScanner';
+import { playSuccessBeep, unlockScannerAudio } from '../utils/scannerFeedback';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
@@ -32,10 +41,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const decoderRef = useRef<ContinuousDecodeHandle | null>(null);
   const mountedRef = useRef(false);
   const handledRef = useRef(false);
+  const detectTimerRef = useRef<number | null>(null);
   const onDetectedRef = useRef(onDetected);
   onDetectedRef.current = onDetected;
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
+  const [scanSuccessFlash, setScanSuccessFlash] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
@@ -64,7 +75,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     );
   };
 
-  const cleanupActiveStream = () => {
+  const cleanupActiveStream = (clearCanvas = true) => {
     if (decoderRef.current) {
       decoderRef.current.stop();
       decoderRef.current = null;
@@ -76,7 +87,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    if (canvasRef.current) {
+    if (clearCanvas && canvasRef.current) {
       const ctx = canvasRef.current.getContext('2d');
       if (ctx) {
         ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
@@ -86,8 +97,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
-      cleanupActiveStream();
+      if (detectTimerRef.current !== null) {
+        window.clearTimeout(detectTimerRef.current);
+        detectTimerRef.current = null;
+      }
+      cleanupActiveStream(true);
       setCameraStatus('idle');
+      setScanSuccessFlash(false);
       setErrorMessage('');
       setTorchSupported(false);
       setTorchOn(false);
@@ -98,10 +114,15 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
     mountedRef.current = true;
     handledRef.current = false;
+    setScanSuccessFlash(false);
 
     return () => {
       mountedRef.current = false;
-      cleanupActiveStream();
+      if (detectTimerRef.current !== null) {
+        window.clearTimeout(detectTimerRef.current);
+        detectTimerRef.current = null;
+      }
+      cleanupActiveStream(true);
     };
   }, [isOpen]);
 
@@ -116,13 +137,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (cameraStatus === 'starting') return;
 
     handledRef.current = false;
+    setScanSuccessFlash(false);
     setCameraStatus('starting');
     setErrorMessage('');
     setTorchSupported(false);
     setTorchOn(false);
 
     // Stop any previous stream tracks synchronously so the user gesture is preserved
-    cleanupActiveStream();
+    cleanupActiveStream(true);
 
     if (!mountedRef.current) return;
 
@@ -214,8 +236,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         (code) => {
           if (!mountedRef.current || handledRef.current) return;
           handledRef.current = true;
-          cleanupActiveStream();
-          onDetectedRef.current(code);
+          cleanupActiveStream(false);
+          playSuccessBeep();
+          setScanSuccessFlash(true);
+          detectTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) {
+              onDetectedRef.current(code);
+            }
+          }, 260);
         },
         (w, h) => {
           if (mountedRef.current) {
@@ -251,10 +279,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   };
 
   const handleStartCamera = () => {
+    unlockScannerAudio();
     void startCameraStream();
   };
 
   const handleCameraSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    unlockScannerAudio();
     const newDeviceId = e.target.value;
     setSelectedDeviceId(newDeviceId);
     try {
@@ -285,8 +315,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    unlockScannerAudio();
     const cleaned = manualCode.trim();
     if (!cleaned) return;
+    playSuccessBeep();
     cleanupActiveStream();
     onDetectedRef.current(cleaned);
   };
@@ -366,7 +398,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           />
 
           <div
-            className="relative w-full h-[320px] rounded-xl overflow-hidden border border-[#2E2E2E]"
+            className={`relative w-full h-[320px] rounded-xl overflow-hidden transition-all ${
+              scanSuccessFlash
+                ? 'border-4 border-[#22c55e] shadow-[0_0_28px_rgba(34,197,94,0.45)]'
+                : 'border border-[#2E2E2E]'
+            }`}
             style={{ backgroundColor: 'transparent' }}
           >
             <canvas
@@ -390,15 +426,23 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
             {cameraStatus === 'active' && (
               <div
-                className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3"
                 style={{
                   backgroundColor: 'transparent',
                   pointerEvents: 'none',
                   zIndex: 2,
                 }}
               >
+                {scanSuccessFlash && (
+                  <div className="px-4 py-1.5 rounded-lg bg-[#22c55e] text-black font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    SCANNED!
+                  </div>
+                )}
                 <div
-                  className="w-56 h-36 rounded-xl border-2 border-[#3B82F6]"
+                  className={`w-56 h-36 rounded-xl transition-colors ${
+                    scanSuccessFlash ? 'border-4 border-[#22c55e]' : 'border-2 border-[#3B82F6]'
+                  }`}
                   style={{ backgroundColor: 'transparent' }}
                 />
               </div>
