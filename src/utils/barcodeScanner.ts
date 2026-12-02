@@ -1,4 +1,4 @@
-import { BrowserMultiFormatReader, IScannerControls } from '@zxing/browser';
+import { BrowserMultiFormatReader } from '@zxing/browser';
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 
 export const BARCODE_DETECTOR_FORMATS = [
@@ -105,10 +105,7 @@ function createZxingReader(): BrowserMultiFormatReader {
     BarcodeFormat.QR_CODE,
   ]);
   hints.set(DecodeHintType.TRY_HARDER, true);
-  return new BrowserMultiFormatReader(hints, {
-    delayBetweenScanAttempts: 150,
-    delayBetweenScanSuccess: 500,
-  });
+  return new BrowserMultiFormatReader(hints);
 }
 
 export interface ContinuousDecodeHandle {
@@ -117,83 +114,95 @@ export interface ContinuousDecodeHandle {
 }
 
 /**
- * Starts continuous barcode/QR scanning directly from an active HTMLVideoElement.
- * Prefers native window.BarcodeDetector and falls back automatically to @zxing/browser.
+ * Draws live frames from an active hidden/1px <video> onto a visible <canvas>
+ * inside a requestAnimationFrame loop, and runs BarcodeDetector (or ZXing fallback)
+ * directly on the canvas frames.
  */
-export async function startContinuousVideoDecoder(
+export async function startCanvasVideoScanner(
   videoElement: HTMLVideoElement,
-  onDetected: (code: string) => void
+  canvasElement: HTMLCanvasElement,
+  onDetected: (code: string) => void,
+  onDimensions?: (width: number, height: number) => void
 ): Promise<ContinuousDecodeHandle> {
   let stopped = false;
+  let rafId: number | null = null;
+  let detectBusy = false;
+  let lastDetectTime = 0;
 
+  const ctx = canvasElement.getContext('2d', { willReadFrequently: true });
   const nativeDetector = await createNativeBarcodeDetector();
-  if (nativeDetector && !stopped) {
-    let timerId: number | null = null;
-    let busy = false;
+  const zxingReader = nativeDetector ? null : createZxingReader();
+  const engine: 'native' | 'zxing' = nativeDetector ? 'native' : 'zxing';
 
-    const scanFrame = async () => {
-      if (stopped) return;
-      if (!busy && videoElement.readyState >= 2 && videoElement.videoWidth > 0) {
-        busy = true;
-        try {
-          const results = await nativeDetector.detect(videoElement);
-          if (!stopped && results && results.length > 0) {
-            const val = results[0]?.rawValue?.trim();
-            if (val) {
-              onDetected(val);
-            }
+  const detectFromCanvas = async () => {
+    if (stopped || detectBusy) return;
+    const now = performance.now();
+    if (now - lastDetectTime < 140) return;
+
+    detectBusy = true;
+    lastDetectTime = now;
+
+    try {
+      if (nativeDetector) {
+        const results = await nativeDetector.detect(canvasElement);
+        if (!stopped && results && results.length > 0) {
+          const val = results[0]?.rawValue?.trim();
+          if (val) {
+            onDetected(val);
           }
-        } catch {
-          // Ignore single-frame detection errors
-        } finally {
-          busy = false;
+        }
+      } else if (zxingReader) {
+        const result = zxingReader.decodeFromCanvas(canvasElement);
+        if (!stopped && result) {
+          const text = result.getText()?.trim();
+          if (text) {
+            onDetected(text);
+          }
         }
       }
-      if (!stopped) {
-        timerId = window.setTimeout(scanFrame, 120);
-      }
-    };
-
-    timerId = window.setTimeout(scanFrame, 120);
-
-    return {
-      engine: 'native',
-      stop: () => {
-        stopped = true;
-        if (timerId !== null) {
-          window.clearTimeout(timerId);
-          timerId = null;
-        }
-      },
-    };
-  }
-
-  // Fallback to @zxing/browser when BarcodeDetector is unavailable
-  const reader = createZxingReader();
-  let controls: IScannerControls | null = null;
-
-  controls = await reader.decodeFromVideoElement(videoElement, (result) => {
-    if (stopped) return;
-    if (result) {
-      const text = result.getText()?.trim();
-      if (text) {
-        onDetected(text);
-      }
+    } catch {
+      // Expected on frames without a readable barcode
+    } finally {
+      detectBusy = false;
     }
-  });
+  };
 
-  if (stopped && controls) {
-    controls.stop();
-  }
+  const renderLoop = () => {
+    if (stopped) return;
+
+    if (
+      ctx &&
+      videoElement.readyState >= 2 &&
+      videoElement.videoWidth > 0 &&
+      videoElement.videoHeight > 0
+    ) {
+      const vw = videoElement.videoWidth;
+      const vh = videoElement.videoHeight;
+
+      if (canvasElement.width !== vw || canvasElement.height !== vh) {
+        canvasElement.width = vw;
+        canvasElement.height = vh;
+        onDimensions?.(vw, vh);
+      }
+
+      ctx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
+      void detectFromCanvas();
+    }
+
+    if (!stopped) {
+      rafId = window.requestAnimationFrame(renderLoop);
+    }
+  };
+
+  rafId = window.requestAnimationFrame(renderLoop);
 
   return {
-    engine: 'zxing',
+    engine,
     stop: () => {
       stopped = true;
-      try {
-        controls?.stop();
-      } catch {
-        // Ignore
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
       }
     },
   };

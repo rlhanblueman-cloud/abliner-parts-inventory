@@ -19,7 +19,7 @@ import {
   ContinuousDecodeHandle,
   enumerateVideoCameras,
   formatCameraError,
-  startContinuousVideoDecoder,
+  startCanvasVideoScanner,
   stopMediaStream,
 } from '../utils/barcodeScanner';
 import { findProductByCode, formatQty } from '../utils/formatters';
@@ -42,6 +42,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onAddNewWithCode,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const decoderRef = useRef<ContinuousDecodeHandle | null>(null);
   const mountedRef = useRef(true);
@@ -92,6 +93,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
+    }
   };
 
   useEffect(() => {
@@ -136,9 +143,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (!mountedRef.current) return;
 
     const videoEl = videoRef.current;
-    if (!videoEl) {
+    const canvasEl = canvasRef.current;
+    if (!videoEl || !canvasEl) {
       setCameraStatus('error');
-      setCameraError('DOMError: <video> element is not mounted.');
+      setCameraError('DOMError: Scanner video/canvas element is not mounted.');
       return;
     }
 
@@ -219,20 +227,29 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         // Optional device enumeration
       }
 
-      // Start continuous barcode decoding (native BarcodeDetector -> @zxing/browser fallback)
-      const decodeHandle = await startContinuousVideoDecoder(videoEl, (code) => {
-        if (!mountedRef.current) return;
-        const now = Date.now();
-        if (lastScanRef.current.code === code && now - lastScanRef.current.time < 1200) {
-          return;
+      // Start requestAnimationFrame canvas rendering + continuous barcode decoding
+      const decodeHandle = await startCanvasVideoScanner(
+        videoEl,
+        canvasEl,
+        (code) => {
+          if (!mountedRef.current) return;
+          const now = Date.now();
+          if (lastScanRef.current.code === code && now - lastScanRef.current.time < 1200) {
+            return;
+          }
+          lastScanRef.current = { code, time: now };
+          setScannedCode(code);
+          setManualInput(code);
+          if (typeof navigator !== 'undefined' && navigator.vibrate) {
+            navigator.vibrate(80);
+          }
+        },
+        (w, h) => {
+          if (mountedRef.current) {
+            setVideoDimensions({ width: w, height: h });
+          }
         }
-        lastScanRef.current = { code, time: now };
-        setScannedCode(code);
-        setManualInput(code);
-        if (typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate(80);
-        }
-      });
+      );
 
       if (!mountedRef.current) {
         decodeHandle.stop();
@@ -393,18 +410,32 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           )}
 
           <div>
+            {/* Hidden-size active <video> kept in DOM so mobile browsers keep decoding frames */}
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              onLoadedMetadata={syncVideoDimensions}
+              onPlaying={syncVideoDimensions}
+              onResize={syncVideoDimensions}
+              style={{
+                position: 'fixed',
+                top: 0,
+                left: 0,
+                width: '1px',
+                height: '1px',
+                opacity: 0.01,
+                pointerEvents: 'none',
+              }}
+            />
+
             <div
               className="relative w-full h-[320px] rounded-xl overflow-hidden border border-[#2E2E2E]"
               style={{ backgroundColor: 'transparent' }}
             >
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                onLoadedMetadata={syncVideoDimensions}
-                onPlaying={syncVideoDimensions}
-                onResize={syncVideoDimensions}
+              <canvas
+                ref={canvasRef}
                 onClick={() => {
                   if (videoRef.current?.paused) {
                     videoRef.current.muted = true;
@@ -416,11 +447,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   height: '320px',
                   objectFit: 'cover',
                   display: 'block',
-                  opacity: 1,
-                  visibility: 'visible',
+                  borderRadius: '12px',
                   position: 'relative',
                   zIndex: 1,
-                  borderRadius: '12px',
                 }}
               />
 

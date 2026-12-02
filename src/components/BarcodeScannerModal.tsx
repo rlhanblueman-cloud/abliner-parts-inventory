@@ -5,7 +5,7 @@ import {
   ContinuousDecodeHandle,
   enumerateVideoCameras,
   formatCameraError,
-  startContinuousVideoDecoder,
+  startCanvasVideoScanner,
   stopMediaStream,
 } from '../utils/barcodeScanner';
 
@@ -27,6 +27,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onClose,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const decoderRef = useRef<ContinuousDecodeHandle | null>(null);
   const mountedRef = useRef(false);
@@ -75,6 +76,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
+    }
   };
 
   useEffect(() => {
@@ -120,9 +127,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (!mountedRef.current) return;
 
     const videoEl = videoRef.current;
-    if (!videoEl) {
+    const canvasEl = canvasRef.current;
+    if (!videoEl || !canvasEl) {
       setCameraStatus('error');
-      setErrorMessage('DOMError: <video> element is not mounted.');
+      setErrorMessage('DOMError: Scanner video/canvas element is not mounted.');
       return;
     }
 
@@ -200,12 +208,21 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         // Optional enumeration
       }
 
-      const decodeHandle = await startContinuousVideoDecoder(videoEl, (code) => {
-        if (!mountedRef.current || handledRef.current) return;
-        handledRef.current = true;
-        cleanupActiveStream();
-        onDetectedRef.current(code);
-      });
+      const decodeHandle = await startCanvasVideoScanner(
+        videoEl,
+        canvasEl,
+        (code) => {
+          if (!mountedRef.current || handledRef.current) return;
+          handledRef.current = true;
+          cleanupActiveStream();
+          onDetectedRef.current(code);
+        },
+        (w, h) => {
+          if (mountedRef.current) {
+            setVideoDimensions({ width: w, height: h });
+          }
+        }
+      );
 
       if (!mountedRef.current || handledRef.current) {
         decodeHandle.stop();
@@ -327,20 +344,33 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           </div>
         )}
 
-        {/* Direct HTML5 Video Viewport */}
+        {/* Direct HTML5 Canvas Viewport fed by 1px active <video> */}
         <div>
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            onLoadedMetadata={syncVideoDimensions}
+            onPlaying={syncVideoDimensions}
+            onResize={syncVideoDimensions}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              width: '1px',
+              height: '1px',
+              opacity: 0.01,
+              pointerEvents: 'none',
+            }}
+          />
+
           <div
             className="relative w-full h-[320px] rounded-xl overflow-hidden border border-[#2E2E2E]"
             style={{ backgroundColor: 'transparent' }}
           >
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              onLoadedMetadata={syncVideoDimensions}
-              onPlaying={syncVideoDimensions}
-              onResize={syncVideoDimensions}
+            <canvas
+              ref={canvasRef}
               onClick={() => {
                 if (videoRef.current?.paused) {
                   videoRef.current.muted = true;
@@ -352,11 +382,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                 height: '320px',
                 objectFit: 'cover',
                 display: 'block',
-                opacity: 1,
-                visibility: 'visible',
+                borderRadius: '12px',
                 position: 'relative',
                 zIndex: 1,
-                borderRadius: '12px',
               }}
             />
 
