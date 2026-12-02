@@ -2,12 +2,12 @@ import { BrowserMultiFormatReader } from '@zxing/browser';
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 
 export const BARCODE_DETECTOR_FORMATS = [
+  'code_128',
+  'code_39',
   'ean_13',
   'ean_8',
   'upc_a',
   'upc_e',
-  'code_128',
-  'code_39',
   'qr_code',
 ] as const;
 
@@ -96,12 +96,12 @@ async function createNativeBarcodeDetector(): Promise<NativeBarcodeDetector | nu
 function createZxingReader(): BrowserMultiFormatReader {
   const hints = new Map<DecodeHintType, unknown>();
   hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+    BarcodeFormat.CODE_128,
+    BarcodeFormat.CODE_39,
     BarcodeFormat.EAN_13,
     BarcodeFormat.EAN_8,
     BarcodeFormat.UPC_A,
     BarcodeFormat.UPC_E,
-    BarcodeFormat.CODE_128,
-    BarcodeFormat.CODE_39,
     BarcodeFormat.QR_CODE,
   ]);
   hints.set(DecodeHintType.TRY_HARDER, true);
@@ -113,10 +113,15 @@ export interface ContinuousDecodeHandle {
   stop: () => void;
 }
 
+const STABILITY_WINDOW_MS = 400;
+const CROP_WIDTH_RATIO = 0.75;
+const CROP_HEIGHT_RATIO = 0.35;
+
 /**
  * Draws live frames from an active hidden/1px <video> onto a visible <canvas>
- * inside a requestAnimationFrame loop, and runs BarcodeDetector (or ZXing fallback)
- * directly on the canvas frames.
+ * inside a requestAnimationFrame loop, crops strictly to the center 75% x 35%
+ * blue guide box onto an offscreen canvas, and requires 2 consecutive identical
+ * reads within 400ms before triggering onDetected.
  */
 export async function startCanvasVideoScanner(
   videoElement: HTMLVideoElement,
@@ -128,40 +133,85 @@ export async function startCanvasVideoScanner(
   let rafId: number | null = null;
   let detectBusy = false;
   let lastDetectTime = 0;
+  let lastCandidate: { code: string; time: number } | null = null;
 
   const ctx = canvasElement.getContext('2d', { willReadFrequently: true });
+  const cropCanvas = document.createElement('canvas');
+  const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
   const nativeDetector = await createNativeBarcodeDetector();
   const zxingReader = nativeDetector ? null : createZxingReader();
   const engine: 'native' | 'zxing' = nativeDetector ? 'native' : 'zxing';
 
-  const detectFromCanvas = async () => {
-    if (stopped || detectBusy) return;
+  const handleCandidateRead = (rawValue: string | undefined) => {
+    const normalized = rawValue?.trim().toUpperCase();
+    if (!normalized || stopped) return;
+
     const now = performance.now();
-    if (now - lastDetectTime < 140) return;
+    if (
+      lastCandidate &&
+      lastCandidate.code === normalized &&
+      now - lastCandidate.time <= STABILITY_WINDOW_MS
+    ) {
+      lastCandidate = null;
+      onDetected(normalized);
+    } else {
+      lastCandidate = { code: normalized, time: now };
+    }
+  };
+
+  const detectFromCroppedRegion = async () => {
+    if (stopped || detectBusy || !cropCtx) return;
+    const now = performance.now();
+    if (now - lastDetectTime < 100) return;
+
+    const cw = canvasElement.width;
+    const ch = canvasElement.height;
+    if (cw <= 0 || ch <= 0) return;
 
     detectBusy = true;
     lastDetectTime = now;
 
     try {
+      // Match the visible object-fit: cover viewport so center 75% x 35% aligns with the blue box
+      const elW = canvasElement.clientWidth || cw;
+      const elH = canvasElement.clientHeight || ch;
+      const containerRatio = elW / elH;
+      const sourceRatio = cw / ch;
+
+      let visibleW = cw;
+      let visibleH = ch;
+      if (sourceRatio > containerRatio) {
+        visibleW = ch * containerRatio;
+      } else {
+        visibleH = cw / containerRatio;
+      }
+
+      const cropW = Math.max(1, Math.min(cw, Math.round(visibleW * CROP_WIDTH_RATIO)));
+      const cropH = Math.max(1, Math.min(ch, Math.round(visibleH * CROP_HEIGHT_RATIO)));
+      const cropX = Math.max(0, Math.round((cw - cropW) / 2));
+      const cropY = Math.max(0, Math.round((ch - cropH) / 2));
+
+      if (cropCanvas.width !== cropW || cropCanvas.height !== cropH) {
+        cropCanvas.width = cropW;
+        cropCanvas.height = cropH;
+      }
+
+      cropCtx.drawImage(canvasElement, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+
       if (nativeDetector) {
-        const results = await nativeDetector.detect(canvasElement);
+        const results = await nativeDetector.detect(cropCanvas);
         if (!stopped && results && results.length > 0) {
-          const val = results[0]?.rawValue?.trim();
-          if (val) {
-            onDetected(val);
-          }
+          handleCandidateRead(results[0]?.rawValue);
         }
       } else if (zxingReader) {
-        const result = zxingReader.decodeFromCanvas(canvasElement);
+        const result = zxingReader.decodeFromCanvas(cropCanvas);
         if (!stopped && result) {
-          const text = result.getText()?.trim();
-          if (text) {
-            onDetected(text);
-          }
+          handleCandidateRead(result.getText());
         }
       }
     } catch {
-      // Expected on frames without a readable barcode
+      // Expected on frames without a readable barcode inside the target rectangle
     } finally {
       detectBusy = false;
     }
@@ -186,7 +236,7 @@ export async function startCanvasVideoScanner(
       }
 
       ctx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
-      void detectFromCanvas();
+      void detectFromCroppedRegion();
     }
 
     if (!stopped) {
@@ -200,6 +250,7 @@ export async function startCanvasVideoScanner(
     engine,
     stop: () => {
       stopped = true;
+      lastCandidate = null;
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;

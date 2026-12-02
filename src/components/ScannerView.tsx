@@ -148,7 +148,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const handleBarcodeDetected = (rawCode: string, fromCamera: boolean) => {
-    const code = rawCode.trim();
+    const code = rawCode.trim().toUpperCase();
     if (!code) return;
 
     const matched = findProductByCode(stocksRef.current, code);
@@ -589,7 +589,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
               {(cameraStatus === 'active' || cameraStatus === 'paused') && (
                 <div
-                  className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
                   style={{
                     backgroundColor: 'transparent',
                     pointerEvents: 'none',
@@ -597,19 +597,19 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   }}
                 >
                   {scanFlash === 'success' && (
-                    <div className="px-4 py-1.5 rounded-lg bg-[#22c55e] text-black font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
+                    <div className="absolute top-3 px-4 py-1.5 rounded-lg bg-[#22c55e] text-black font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4" />
                       SCANNED!
                     </div>
                   )}
                   {scanFlash === 'error' && (
-                    <div className="px-4 py-1.5 rounded-lg bg-[#EF4444] text-white font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
+                    <div className="absolute top-3 px-4 py-1.5 rounded-lg bg-[#EF4444] text-white font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
                       <AlertTriangle className="w-4 h-4" />
                       NOT FOUND
                     </div>
                   )}
                   <div
-                    className={`w-56 h-36 rounded-xl transition-colors ${
+                    className={`w-[75%] h-[35%] rounded-xl transition-colors ${
                       scanFlash === 'success'
                         ? 'border-4 border-[#22c55e]'
                         : scanFlash === 'error'

@@ -316,7 +316,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     unlockScannerAudio();
-    const cleaned = manualCode.trim();
+    const cleaned = manualCode.trim().toUpperCase();
     if (!cleaned) return;
     playSuccessBeep();
     cleanupActiveStream();
@@ -426,7 +426,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
             {cameraStatus === 'active' && (
               <div
-                className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center"
                 style={{
                   backgroundColor: 'transparent',
                   pointerEvents: 'none',
@@ -434,13 +434,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                 }}
               >
                 {scanSuccessFlash && (
-                  <div className="px-4 py-1.5 rounded-lg bg-[#22c55e] text-black font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
+                  <div className="absolute top-3 px-4 py-1.5 rounded-lg bg-[#22c55e] text-black font-display font-extrabold text-sm tracking-wide shadow-lg inline-flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4" />
                     SCANNED!
                   </div>
                 )}
                 <div
-                  className={`w-56 h-36 rounded-xl transition-colors ${
+                  className={`w-[75%] h-[35%] rounded-xl transition-colors ${
                     scanSuccessFlash ? 'border-4 border-[#22c55e]' : 'border-2 border-[#3B82F6]'
                   }`}
                   style={{ backgroundColor: 'transparent' }}
